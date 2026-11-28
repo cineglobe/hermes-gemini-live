@@ -88,8 +88,8 @@ const GL_DENY = /^\W*(?:no,?\s+)?(?:deny|denied|reject)(?:\s+(?:it|that))?\W*$/i
 // What the user sees of a notice: the news, without the instructions meant for the voice.
 function glNoticeShown(text) {
   return text
-    .replace(/\[Hermes update\]\s*/g, '')
-    .replace(/\s*(?:Tell the user what that says, and only that\. Say something was done only if it says so\. If it asks a question, ask the user, then send their reply with ask_hermes, where last_task\.|Acknowledge it in a few words\.|Acknowledge it in a word or two[^\n]*|Ask it as one short, plain question[^\n]*|Say so briefly if the user is still deciding\.|Say in one plain sentence what it wants to do[^\n]*)/g, '')
+    .replace(/\[(?:Hermes update|System)\]\s*/g, '')
+    .replace(/\s*(?:Tell the user what that says, and only that\. Say something was done only if it says so\. If it asks a question, ask the user, then send their reply with ask_hermes, where last_task\.|Acknowledge it in a few words\.|Acknowledge it in a word or two[^\n]*|Ask it as one short, plain question[^\n]*|Say so briefly if the user is still deciding\.|Say in one plain sentence what it wants to do[^\n]*|Keep this in mind for follow-ups; no need to announce unless relevant\.)/g, '')
 }
 
 const GL_APPROVAL_WORDS = /\b(?:approv\w*|den(?:y|ies|ied)|reject\w*|allow\w*|go ahead|yes|confirm\w*)\b/i
@@ -252,6 +252,168 @@ function glCondense(messages, limit) {
   }
 
   return out.slice(-Math.max(1, Math.min(limit || 8, 30)))
+}
+
+// ── multi-thread naming, recency & disambiguation helpers ──────────────────────────────────────
+
+const GL_REF_STOPWORDS = new Set([
+  'the', 'a', 'an', 'my', 'our', 'this', 'that', 'thread', 'chat', 'conversation', 'session',
+  'task', 'job', 'bot', 'agent', 'one', 'about', 'for', 'on', 'in', 'to', 'with', 'of'
+])
+
+function glThreadTitle(rawTitle, preview, fallback) {
+  const clean = glSquash(rawTitle || '')
+  if (clean && !/^untitled$/i.test(clean)) {
+    return glClip(clean, 80)
+  }
+  const fromPreview = glPlain(preview || '')
+  if (fromPreview) {
+    return glClip(fromPreview, 64)
+  }
+
+  return fallback || 'Untitled'
+}
+
+function glFormatRecency(lastActiveSec, nowMs) {
+  if (!lastActiveSec || !Number.isFinite(lastActiveSec)) {
+    return ''
+  }
+  const mins = Math.max(0, Math.round(((nowMs || glNow()) / 1000 - lastActiveSec) / 60))
+  if (mins < 1) {
+    return 'just now'
+  }
+  if (mins < 60) {
+    return `${mins}m ago`
+  }
+  const hours = Math.round(mins / 60)
+  if (hours < 24) {
+    return `${hours}h ago`
+  }
+
+  return `${Math.round(hours / 24)}d ago`
+}
+
+function glNormalizeRef(text) {
+  return String(text || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function glRefTokens(text) {
+  return glNormalizeRef(text)
+    .split(' ')
+    .filter(w => w.length >= 2 && !GL_REF_STOPWORDS.has(w))
+}
+
+function glAnnotateThreads(rows) {
+  const counts = new Map()
+  for (const row of rows) {
+    const key = glNormalizeRef(row.title)
+    if (key) {
+      counts.set(key, (counts.get(key) || 0) + 1)
+    }
+  }
+
+  return rows.map(row => {
+    const key = glNormalizeRef(row.title)
+    const duplicateTitle = Boolean(key && (counts.get(key) || 0) > 1)
+    let disambiguator = ''
+    if (duplicateTitle) {
+      const parts = []
+      if (row.working) {
+        parts.push('working')
+      } else if (row.kind === 'bot') {
+        parts.push('bot')
+      } else if (row.status) {
+        parts.push(row.status)
+      }
+      if (row.recency) {
+        parts.push(row.recency)
+      }
+      const snippet = glPlain(row.latest || '')
+      if (snippet && glNormalizeRef(snippet) !== key) {
+        parts.push(glClip(snippet, 36))
+      }
+      disambiguator = parts.slice(0, 2).join(', ') || String(row.id || '').slice(0, 8)
+    }
+    const displayLabel = disambiguator ? `${row.title} (${disambiguator})` : row.title
+
+    return { ...row, duplicateTitle, disambiguator, displayLabel }
+  })
+}
+
+function glMatchThreads(rows, ref) {
+  const raw = String(ref || '').trim()
+  if (!raw || !Array.isArray(rows) || !rows.length) {
+    return { match: null, ambiguous: false, candidates: [] }
+  }
+
+  const exactId = rows.filter(r => r.id === raw || r.liveId === raw || r.storedId === raw)
+  if (exactId.length === 1) {
+    return { match: exactId[0], ambiguous: false, candidates: exactId }
+  }
+  if (exactId.length > 1) {
+    return { match: null, ambiguous: true, candidates: exactId }
+  }
+
+  const norm = glNormalizeRef(raw)
+  if (!norm) {
+    return { match: null, ambiguous: false, candidates: [] }
+  }
+
+  const exactTitle = rows.filter(r => glNormalizeRef(r.title) === norm || (r.bot && glNormalizeRef(r.bot) === norm) || glNormalizeRef(r.displayLabel) === norm)
+  if (exactTitle.length === 1) {
+    return { match: exactTitle[0], ambiguous: false, candidates: exactTitle }
+  }
+  if (exactTitle.length > 1) {
+    return { match: null, ambiguous: true, candidates: exactTitle }
+  }
+
+  const tokens = glRefTokens(raw)
+  const core = tokens.join(' ')
+  if (!core) {
+    return { match: null, ambiguous: false, candidates: [] }
+  }
+
+  const scored = []
+  for (const row of rows) {
+    const titleNorm = glNormalizeRef(row.title)
+    const botNorm = glNormalizeRef(row.bot || '')
+    const labelNorm = glNormalizeRef(row.displayLabel || '')
+    const previewNorm = glNormalizeRef(row.latest || '')
+    const combinedTitle = `${titleNorm} ${botNorm} ${labelNorm}`.trim()
+    const combinedAll = `${combinedTitle} ${previewNorm}`.trim()
+    let score = 0
+
+    if (titleNorm === core || (botNorm && botNorm === core)) {
+      score = 4
+    } else if (titleNorm.includes(core) || (botNorm && botNorm.includes(core)) || labelNorm.includes(core)) {
+      score = 3
+    } else if (tokens.every(tok => combinedTitle.includes(tok))) {
+      score = 2
+    } else if (previewNorm.includes(core) || tokens.every(tok => combinedAll.includes(tok))) {
+      score = 1
+    }
+
+    if (score > 0) {
+      scored.push({ row, score })
+    }
+  }
+
+  if (!scored.length) {
+    return { match: null, ambiguous: false, candidates: [] }
+  }
+
+  const top = Math.max(...scored.map(s => s.score))
+  const best = scored.filter(s => s.score === top).map(s => s.row)
+
+  if (best.length === 1) {
+    return { match: best[0], ambiguous: false, candidates: best }
+  }
+
+  return { match: null, ambiguous: true, candidates: best }
 }
 
 // Tool symbols as line art in a -1..1 box. They are sampled into dots, so every symbol can be drawn
@@ -817,7 +979,10 @@ function createGeminiLiveEngine(env) {
     startedAt: 0,
     transcript: [], // { id, role: 'user'|'assistant'|'system', text, ts, final }
     activity: [], // { id, name, label, status: 'running'|'done'|'error', detail, ts }
-    delegation: null // { id, request, sessionId, status, lastTool, partial, result, startedAt, finishedAt }
+    delegation: null, // { id, request, sessionId, threadTitle, status, lastTool, partial, result, startedAt, finishedAt }
+    threads: [], // normalized overview rows for UI & voice grounding
+    threadsUpdatedAt: 0,
+    targetThread: null // explicitly selected target thread { id, liveId, storedId, title, displayLabel, kind, status, working, profile, latest }
   }
 
   let ws = null
@@ -897,7 +1062,9 @@ function createGeminiLiveEngine(env) {
       ...state,
       transcript: state.transcript.slice(),
       activity: state.activity.slice(),
-      delegation: state.delegation ? { ...state.delegation } : null
+      delegation: state.delegation ? { ...state.delegation } : null,
+      threads: state.threads.map(t => ({ ...t })),
+      targetThread: state.targetThread ? { ...state.targetThread } : null
     }
   }
 
@@ -1193,8 +1360,40 @@ function createGeminiLiveEngine(env) {
     return Boolean(mcpCache && mcpCache.servers.some(s => s.tools.some(t => t.name === name)))
   }
 
+  function buildWorkspaceContext() {
+    const out = {}
+    const target = effectiveTarget()
+    if (target) {
+      out.target_thread = target
+    }
+    if (state.threads.length) {
+      out.threads = state.threads.slice(0, 12).map(t => ({
+        thread_id: t.id,
+        title: t.displayLabel || t.title,
+        status: t.status,
+        working: Boolean(t.working),
+        on_screen: Boolean(t.onScreen),
+        selected: Boolean(state.targetThread && matchesTarget(t, state.targetThread)),
+        recency: t.recency || '',
+        latest: glClip(t.latest || '', 140)
+      }))
+    }
+    const d = state.delegation
+    if (d && d.status === 'working') {
+      out.active_task = {
+        request: glClip(d.request, 240),
+        status: d.status,
+        thread_title: d.threadTitle || titleForSession(d.sessionId) || '',
+        last_tool: d.lastTool || ''
+      }
+    }
+
+    return out
+  }
+
   async function mintSession(overrides) {
     const context = {
+      ...buildWorkspaceContext(),
       ...(overrides.context || {}),
       ...(mcpBrief.length ? { mcp: mcpBrief } : {}),
       time_zone: Intl.DateTimeFormat().resolvedOptions().timeZone
@@ -1367,10 +1566,13 @@ function createGeminiLiveEngine(env) {
         try {
           if (swap) {
             // A persona/voice change needs a new system instruction, so it is a new session
-            // that carries the conversation over as context instead of a resumed one.
-            await connect({ persona: swap.persona, voice: swap.voice, context: { carry_over: carryOver() } })
+            // that carries the conversation and workspace context over instead of a resumed one.
+            await connect({ persona: swap.persona, voice: swap.voice, context: { ...freshContext, ...buildWorkspaceContext(), carry_over: carryOver() } })
           } else {
-            await connect({ resumeHandle: resumeHandle, context: resumeHandle ? {} : { carry_over: carryOver() } })
+            await connect({
+              resumeHandle: resumeHandle,
+              context: resumeHandle ? {} : { ...freshContext, ...buildWorkspaceContext(), carry_over: carryOver() }
+            })
           }
 
           reconnectAttempts = 0
@@ -1660,6 +1862,12 @@ function createGeminiLiveEngine(env) {
     if (args.check) {
       return String(args.check)
     }
+    if (args.clear) {
+      return 'clear target'
+    }
+    if (args.thread_ref) {
+      return glClip(args.thread_ref, 80)
+    }
     return args.thread_id ? `thread ${String(args.thread_id).slice(0, 12)}` : ''
   }
 
@@ -1668,6 +1876,7 @@ function createGeminiLiveEngine(env) {
     check_hermes: 'Checked progress',
     cancel_hermes: 'Stopped Hermes',
     list_threads: 'Listed threads',
+    select_thread: 'Selected target thread',
     read_thread: 'Read a thread',
     message_thread: 'Messaged a thread',
     stop_thread: 'Stopped a thread',
@@ -1694,42 +1903,176 @@ function createGeminiLiveEngine(env) {
     change_voice: 'Changing voice'
   }
 
-  // ── Hermes delegation ────────────────────────────────────────────────────────────────────────
+  // ── Hermes delegation & multi-thread coordination ────────────────────────────────────────────
+
+  function matchesTarget(row, target) {
+    if (!row || !target) {
+      return false
+    }
+
+    return Boolean(
+      (row.id && row.id === target.id) ||
+        (row.liveId && target.liveId && row.liveId === target.liveId) ||
+        (row.storedId && target.storedId && row.storedId === target.storedId)
+    )
+  }
+
+  function findKnownThread(sessionId) {
+    if (!sessionId) {
+      return null
+    }
+    const id = String(sessionId)
+
+    return (
+      state.threads.find(t => t.id === id || t.liveId === id || t.storedId === id) ||
+      threadIndex.get(id) ||
+      null
+    )
+  }
+
+  function titleForSession(sessionId) {
+    const hit = findKnownThread(sessionId)
+    if (hit) {
+      return hit.displayLabel || hit.title || ''
+    }
+    const focus = (env.focus && env.focus()) || {}
+    if (sessionId && focus.sessionId === sessionId && freshContext && freshContext.chat_title) {
+      return glClip(freshContext.chat_title, 80)
+    }
+
+    return ''
+  }
+
+  function candidateSummary(row) {
+    return {
+      thread_id: row.id,
+      title: row.displayLabel || row.title,
+      kind: row.kind,
+      status: row.status,
+      working: Boolean(row.working),
+      on_screen: Boolean(row.onScreen),
+      selected: Boolean(state.targetThread && matchesTarget(row, state.targetThread)),
+      recency: row.recency || undefined,
+      latest: glClip(row.latest || '', 140) || undefined
+    }
+  }
+
+  function effectiveTarget() {
+    if (state.targetThread) {
+      return {
+        thread_id: state.targetThread.id,
+        title: state.targetThread.displayLabel || state.targetThread.title,
+        status: state.targetThread.status || 'idle',
+        working: Boolean(state.targetThread.working),
+        source: 'selected'
+      }
+    }
+    const d = state.delegation
+    if (d && d.status === 'working' && d.sessionId) {
+      return {
+        thread_id: d.sessionId,
+        title: d.threadTitle || titleForSession(d.sessionId) || 'Current task',
+        status: 'working',
+        working: true,
+        source: 'running_task'
+      }
+    }
+    const focus = (env.focus && env.focus()) || {}
+    if (focus.sessionId) {
+      const row = findKnownThread(focus.sessionId)
+
+      return {
+        thread_id: focus.sessionId,
+        title: (row && (row.displayLabel || row.title)) || (freshContext && freshContext.chat_title) || 'Open chat',
+        status: (row && row.status) || 'idle',
+        working: Boolean(row && row.working),
+        source: 'open_chat'
+      }
+    }
+    if (d && d.sessionId) {
+      return {
+        thread_id: d.sessionId,
+        title: d.threadTitle || titleForSession(d.sessionId) || 'Last task',
+        status: 'idle',
+        working: false,
+        source: 'last_task'
+      }
+    }
+
+    return null
+  }
+
+  function setTargetThread(row, { notify } = {}) {
+    if (!row) {
+      const had = state.targetThread
+      state.targetThread = null
+      emit()
+      if (notify && had && state.phase === 'live') {
+        queueNotice('[System] The user cleared the pinned target thread; follow-ups now return to automatic routing. Keep this in mind for follow-ups; no need to announce unless relevant.')
+      }
+
+      return null
+    }
+    const next = {
+      id: row.id,
+      liveId: row.liveId || '',
+      storedId: row.storedId || '',
+      title: row.title || 'Untitled',
+      displayLabel: row.displayLabel || row.title || 'Untitled',
+      kind: row.kind || 'active',
+      status: row.status || 'idle',
+      working: Boolean(row.working),
+      profile: row.profile || '',
+      latest: row.latest || ''
+    }
+    const changed = !matchesTarget(next, state.targetThread)
+    state.targetThread = next
+    emit()
+    if (notify && changed && state.phase === 'live') {
+      queueNotice(`[System] The user selected thread “${next.displayLabel}” (${next.working ? 'working' : next.status}, id: ${next.id}) as the target thread for follow-ups. Keep this in mind for follow-ups; no need to announce unless relevant.`)
+    }
+
+    return next
+  }
 
   async function resolveTarget(threadId) {
     if (threadId) {
       const known = threadIndex.get(String(threadId))
       if (known && known.liveId) {
-        return { sessionId: known.liveId, viaComposer: false }
+        return { sessionId: known.liveId, viaComposer: false, threadTitle: known.displayLabel || known.title || '' }
       }
       if (known && known.storedId && !known.profile) {
         const resumed = await env.rpc('session.resume', { session_id: known.storedId, omit_messages: true, inline_images: false }, 60000)
         const liveId = resumed && resumed.session_id
         if (liveId) {
           known.liveId = liveId
+          if (state.targetThread && matchesTarget(known, state.targetThread)) {
+            state.targetThread = { ...state.targetThread, liveId }
+            emit()
+          }
 
-          return { sessionId: liveId, viaComposer: false }
+          return { sessionId: liveId, viaComposer: false, threadTitle: known.displayLabel || known.title || '' }
         }
       }
 
-      return { sessionId: String(threadId), viaComposer: false }
+      return { sessionId: String(threadId), viaComposer: false, threadTitle: (known && (known.displayLabel || known.title)) || '' }
     }
 
     const focus = (env.focus && env.focus()) || {}
 
     if (focus.sessionId) {
-      return { sessionId: focus.sessionId, viaComposer: Boolean(env.submitToChat) }
+      return { sessionId: focus.sessionId, viaComposer: Boolean(env.submitToChat), threadTitle: titleForSession(focus.sessionId) }
     }
 
     if (env.ensureSession) {
       const created = await env.ensureSession()
 
       if (created) {
-        return { sessionId: created, viaComposer: false }
+        return { sessionId: created, viaComposer: false, threadTitle: titleForSession(created) }
       }
     }
 
-    return { sessionId: '', viaComposer: Boolean(env.submitToChat) }
+    return { sessionId: '', viaComposer: Boolean(env.submitToChat), threadTitle: '' }
   }
 
   async function voiceContext() {
@@ -1740,13 +2083,30 @@ function createGeminiLiveEngine(env) {
       .join('\n')
   }
 
-  // The voice chooses: the chat the call started from, a new session, or the last task's session.
-  async function taskTarget(args, previous) {
+  // The voice chooses: a named/selected thread, the chat the call started from, a new session, or the last task's session.
+  async function taskTarget(args, previous, resolvedThread) {
+    if (resolvedThread) {
+      return resolveTarget(resolvedThread.id)
+    }
     if (args.thread_id) {
       return resolveTarget(args.thread_id)
     }
+    if (args.where === 'target') {
+      if (state.targetThread) {
+        return resolveTarget(state.targetThread.id)
+      }
+      const focus = (env.focus && env.focus()) || {}
+      if (focus.sessionId) {
+        return resolveTarget()
+      }
+
+      return { error: 'No target thread is selected. Call select_thread first, or choose open_chat or new.' }
+    }
     if (args.where === 'last_task' && previous && previous.sessionId) {
-      return { sessionId: previous.sessionId, viaComposer: false }
+      return { sessionId: previous.sessionId, viaComposer: false, threadTitle: previous.threadTitle || titleForSession(previous.sessionId) }
+    }
+    if (!args.where && state.targetThread) {
+      return resolveTarget(state.targetThread.id)
     }
     const focus = (env.focus && env.focus()) || {}
     if (args.where !== 'new' && focus.sessionId) {
@@ -1754,7 +2114,7 @@ function createGeminiLiveEngine(env) {
     }
     const created = await env.rpc('session.create', {}, 30000).catch(() => null)
 
-    return created && created.session_id ? { sessionId: created.session_id, viaComposer: false, fresh: true } : resolveTarget()
+    return created && created.session_id ? { sessionId: created.session_id, viaComposer: false, fresh: true, threadTitle: '' } : resolveTarget()
   }
 
   async function submitToHermes(sessionId, text, viaComposer, fresh) {
@@ -2014,6 +2374,8 @@ function createGeminiLiveEngine(env) {
     emit()
 
     const what = glClip(d.request, 160)
+    const whereTitle = d.threadTitle || titleForSession(d.sessionId)
+    const inThread = whereTitle ? ` in thread “${glClip(whereTitle, 60)}”` : ''
     const outcome = interrupted
       ? `${state.agentName} stopped before finishing.`
       : failed
@@ -2021,87 +2383,363 @@ function createGeminiLiveEngine(env) {
         : text
           ? `${state.agentName} replied: ${d.result}`
           : `${state.agentName} finished without a written answer.`
-    queueNotice(`[Hermes update] About your request “${what}”: ${outcome} Tell the user what that says, and only that. Say something was done only if it says so. If it asks a question, ask the user, then send their reply with ask_hermes, where last_task.`)
+    queueNotice(`[Hermes update] About your request “${what}”${inThread}: ${outcome} Tell the user what that says, and only that. Say something was done only if it says so. If it asks a question, ask the user, then send their reply with ask_hermes, where last_task.`)
   }
 
   // ── client tools ─────────────────────────────────────────────────────────────────────────────
 
-  async function listThreads(args) {
-    const scope = args.scope || 'all'
+  async function refreshThreads(opts) {
+    const scope = (opts && opts.scope) || 'all'
+    const includeActive = scope === 'active' || scope === 'all'
+    const includeRecent = scope === 'recent' || scope === 'all'
+    const includeBots = scope === 'bots' || scope === 'all'
     const focus = (env.focus && env.focus()) || {}
-    const out = {}
+    const nowMs = glNow()
+    const activeRaw = []
+    const recentRaw = []
+    const botsRaw = []
+    let botsError = ''
 
-    if (scope === 'active' || scope === 'all') {
+    if (includeActive) {
       const live = await env.rpc('session.active_list', { current_session_id: focus.sessionId || null }, 10000)
-      out.active = ((live && live.sessions) || []).slice(0, 15).map(s => {
-        threadIndex.set(s.id, { liveId: s.id, storedId: s.session_key, title: s.title, kind: 'live' })
-
-        return {
-          thread_id: s.id,
-          title: glClip(s.title || 'Untitled', 80),
-          status: s.status,
-          on_screen: Boolean(s.current),
+      for (const s of ((live && live.sessions) || []).slice(0, 15)) {
+        const lastActive = s.last_active || 0
+        const minsAgo = lastActive ? Math.max(0, Math.round((nowMs / 1000 - lastActive) / 60)) : 0
+        activeRaw.push({
+          id: s.id,
+          liveId: s.id,
+          storedId: s.session_key || '',
+          title: glThreadTitle(s.title, s.preview, 'Untitled'),
+          kind: 'active',
+          status: s.status || 'idle',
           working: Boolean(GL_BUSY_STATUSES[s.status]),
-          last_active_min_ago: Math.max(0, Math.round((glNow() / 1000 - (s.last_active || 0)) / 60)),
-          latest: glClip(s.preview || '', 160)
+          onScreen: Boolean(s.current || (focus.sessionId && s.id === focus.sessionId)),
+          lastActive,
+          lastActiveMinAgo: minsAgo,
+          recency: lastActive ? glFormatRecency(lastActive, nowMs) : '',
+          latest: glClip(glPlain(s.preview || ''), 160),
+          preview: s.preview || ''
+        })
+      }
+    }
+
+    const liveKeys = new Set(activeRaw.map(r => r.storedId).filter(Boolean))
+    if (!includeActive) {
+      for (const v of threadIndex.values()) {
+        if (v.liveId && v.storedId) {
+          liveKeys.add(v.storedId)
         }
+      }
+    }
+
+    if (includeRecent) {
+      try {
+        const stored = await env.rpc('session.list', { limit: 10 }, 10000)
+        for (const s of ((stored && stored.sessions) || []).filter(r => !liveKeys.has(r.id)).slice(0, 10)) {
+          const lastActive = s.last_active || s.updated_at || 0
+          recentRaw.push({
+            id: s.id,
+            liveId: '',
+            storedId: s.id,
+            title: glThreadTitle(s.title, s.preview, 'Untitled'),
+            kind: 'recent',
+            status: 'saved',
+            working: false,
+            onScreen: Boolean(focus.storedId && s.id === focus.storedId),
+            messages: s.message_count,
+            lastActive,
+            lastActiveMinAgo: lastActive ? Math.max(0, Math.round((nowMs / 1000 - lastActive) / 60)) : null,
+            recency: lastActive ? glFormatRecency(lastActive, nowMs) : '',
+            latest: glClip(glPlain(s.preview || ''), 140),
+            preview: s.preview || ''
+          })
+        }
+      } catch (error) {
+        log('debug', `session.list unavailable: ${error && error.message}`)
+      }
+    }
+
+    if (includeBots) {
+      try {
+        const roster = await env.rpc('profiles.list', { include_sessions: true }, 15000)
+        const liveByKey = new Map(activeRaw.filter(r => r.liveId && r.storedId).map(r => [r.storedId, r.liveId]))
+        if (!includeActive) {
+          for (const v of threadIndex.values()) {
+            if (v.liveId && v.storedId && !liveByKey.has(v.storedId)) {
+              liveByKey.set(v.storedId, v.liveId)
+            }
+          }
+        }
+        for (const p of ((roster && roster.profiles) || []).filter(x => !x.is_default && x.canonical_session).slice(0, 12)) {
+          const chat = p.canonical_session
+          const storedId = chat.resolved_id || chat.id
+          const liveId = liveByKey.get(storedId) || ''
+          const id = liveId || `bot:${p.name}`
+          const botName = p.display_name || p.name
+          const lastActive = chat.last_active || 0
+          botsRaw.push({
+            id,
+            liveId,
+            storedId,
+            profile: p.name,
+            bot: botName,
+            title: glClip(botName, 80),
+            kind: 'bot',
+            status: liveId ? 'active' : 'bot',
+            live: Boolean(liveId),
+            working: false,
+            onScreen: Boolean(focus.sessionId && liveId && liveId === focus.sessionId),
+            lastActive,
+            lastActiveMinAgo: lastActive ? Math.max(0, Math.round((nowMs / 1000 - lastActive) / 60)) : null,
+            recency: lastActive ? glFormatRecency(lastActive, nowMs) : '',
+            latest: glClip(glPlain(chat.preview || ''), 180),
+            preview: chat.preview || ''
+          })
+        }
+      } catch (error) {
+        botsError = glClip(error && error.message, 160)
+      }
+    }
+
+    const annotated = glAnnotateThreads([...activeRaw, ...recentRaw, ...botsRaw])
+    const active = annotated.filter(r => r.kind === 'active')
+    const recent = annotated.filter(r => r.kind === 'recent')
+    const bots = annotated.filter(r => r.kind === 'bot')
+
+    for (const row of annotated) {
+      threadIndex.set(row.id, {
+        liveId: row.liveId,
+        storedId: row.storedId,
+        profile: row.profile || '',
+        title: row.title,
+        displayLabel: row.displayLabel,
+        kind: row.kind === 'active' ? 'live' : row.kind === 'recent' ? 'stored' : 'bot',
+        status: row.status,
+        working: row.working,
+        preview: row.preview,
+        latest: row.latest
       })
     }
 
-    if (scope === 'recent' || scope === 'all') {
-      const stored = await env.rpc('session.list', { limit: 10 }, 10000)
-      const liveKeys = new Set([...threadIndex.values()].map(v => v.storedId).filter(Boolean))
-      out.recent = ((stored && stored.sessions) || [])
-        .filter(s => !liveKeys.has(s.id))
-        .slice(0, 10)
-        .map(s => {
-          threadIndex.set(s.id, { storedId: s.id, title: s.title, kind: 'stored' })
+    // Merge into state.threads (full replace for scope='all', section update for narrower scopes)
+    if (scope === 'all') {
+      state.threads = annotated
+    } else {
+      const kept = state.threads.filter(r => r.kind !== scope)
+      state.threads = glAnnotateThreads([...kept, ...annotated])
+    }
+    state.threadsUpdatedAt = nowMs
 
-          return { thread_id: s.id, title: glClip(s.title || s.preview || 'Untitled', 80), messages: s.message_count, latest: glClip(s.preview || '', 140) }
-        })
+    if (state.targetThread) {
+      const updated = state.threads.find(r => matchesTarget(r, state.targetThread))
+      if (updated) {
+        state.targetThread = {
+          ...state.targetThread,
+          id: updated.id,
+          liveId: updated.liveId || state.targetThread.liveId,
+          storedId: updated.storedId || state.targetThread.storedId,
+          title: updated.title,
+          displayLabel: updated.displayLabel,
+          status: updated.status,
+          working: updated.working,
+          latest: updated.latest
+        }
+      }
+    }
+
+    emit()
+
+    return { active, recent, bots, all: state.threads, botsError }
+  }
+
+  async function resolveThreadRef(args, opts) {
+    const idArg = glSquash((args && args.thread_id) || '')
+    const refArg = glSquash((args && args.thread_ref) || '')
+    const raw = idArg || refArg
+    if (!raw) {
+      return { empty: true }
+    }
+
+    // Fast path: exact id in current thread cache
+    let rows = state.threads
+    let direct = rows.find(r => r.id === raw || r.liveId === raw || r.storedId === raw)
+    if (!direct) {
+      const refreshed = await refreshThreads({ scope: 'all' }).catch(() => null)
+      rows = (refreshed && refreshed.all) || state.threads
+      direct = rows.find(r => r.id === raw || r.liveId === raw || r.storedId === raw)
+    }
+    if (direct) {
+      return { thread: direct }
+    }
+
+    const matched = glMatchThreads(rows, raw)
+    if (matched.ambiguous) {
+      return {
+        ambiguous: true,
+        response: {
+          status: 'needs_clarification',
+          ambiguous: true,
+          query: raw,
+          candidates: matched.candidates.slice(0, 5).map(candidateSummary),
+          note: `Multiple threads match “${raw}”. Do not guess. Briefly describe these matching threads (title, status, and recent activity) and ask the user which one they mean.`
+        }
+      }
+    }
+    if (matched.match) {
+      return { thread: matched.match }
+    }
+
+    const indexed = threadIndex.get(raw)
+    if (indexed) {
+      return {
+        thread: {
+          id: raw,
+          liveId: indexed.liveId || '',
+          storedId: indexed.storedId || '',
+          profile: indexed.profile || '',
+          title: indexed.title || raw,
+          displayLabel: indexed.displayLabel || indexed.title || raw,
+          kind: indexed.kind === 'live' ? 'active' : indexed.kind === 'stored' ? 'recent' : indexed.kind || 'active',
+          status: indexed.status || 'idle',
+          working: Boolean(indexed.working),
+          latest: indexed.latest || indexed.preview || ''
+        }
+      }
+    }
+
+    if (opts && opts.allowOpaqueId && idArg && !/\s/.test(idArg)) {
+      return { opaqueId: idArg }
+    }
+
+    return {
+      notFound: true,
+      response: {
+        error: `No thread matched “${raw}”.`,
+        available: rows.slice(0, 6).map(candidateSummary)
+      }
+    }
+  }
+
+  async function listThreads(args) {
+    const scope = (args && args.scope) || 'all'
+    const query = glSquash((args && args.query) || '')
+    const { active, recent, bots, all, botsError } = await refreshThreads({ scope })
+    const lastSessionId = state.delegation && state.delegation.sessionId
+    const filterRow = row => {
+      if (!query) {
+        return true
+      }
+      const norm = glNormalizeRef(query)
+      const tokens = glRefTokens(query)
+      const hay = glNormalizeRef(`${row.title} ${row.displayLabel} ${row.bot || ''} ${row.latest || ''}`)
+
+      return (norm && hay.includes(norm)) || (tokens.length > 0 && tokens.every(tok => hay.includes(tok)))
+    }
+
+    const out = {}
+    if (scope === 'active' || scope === 'all') {
+      out.active = active.filter(filterRow).map(r => ({
+        thread_id: r.id,
+        title: r.title,
+        display_label: r.duplicateTitle ? r.displayLabel : undefined,
+        status: r.status,
+        on_screen: r.onScreen,
+        working: r.working,
+        selected: Boolean(state.targetThread && matchesTarget(r, state.targetThread)),
+        is_last_task: Boolean(lastSessionId && (r.id === lastSessionId || r.liveId === lastSessionId)),
+        last_active_min_ago: r.lastActiveMinAgo,
+        recency: r.recency || undefined,
+        latest: r.latest
+      }))
+    }
+
+    if (scope === 'recent' || scope === 'all') {
+      out.recent = recent.filter(filterRow).map(r => ({
+        thread_id: r.id,
+        title: r.title,
+        display_label: r.duplicateTitle ? r.displayLabel : undefined,
+        selected: Boolean(state.targetThread && matchesTarget(r, state.targetThread)),
+        messages: r.messages,
+        recency: r.recency || undefined,
+        latest: r.latest
+      }))
     }
 
     if (scope === 'bots' || scope === 'all') {
-      try {
-        const roster = await env.rpc('profiles.list', { include_sessions: true }, 15000)
-        const liveByKey = new Map([...threadIndex.values()].filter(v => v.liveId && v.storedId).map(v => [v.storedId, v.liveId]))
-        out.bots = ((roster && roster.profiles) || [])
-          .filter(p => !p.is_default && p.canonical_session)
-          .slice(0, 12)
-          .map(p => {
-            const chat = p.canonical_session
-            const storedId = chat.resolved_id || chat.id
-            const liveId = liveByKey.get(storedId) || ''
-            const id = liveId || `bot:${p.name}`
-            threadIndex.set(id, { liveId, storedId, profile: p.name, title: p.display_name || p.name, kind: 'bot', preview: chat.preview })
-
-            return {
-              thread_id: id,
-              bot: p.display_name || p.name,
-              live: Boolean(liveId),
-              last_active_min_ago: chat.last_active ? Math.max(0, Math.round((glNow() / 1000 - chat.last_active) / 60)) : null,
-              latest: glClip(chat.preview || '', 180)
-            }
-          })
-      } catch (error) {
-        out.bots_error = glClip(error && error.message, 160)
+      if (botsError) {
+        out.bots_error = botsError
+      } else {
+        out.bots = bots.filter(filterRow).map(r => ({
+          thread_id: r.id,
+          bot: r.bot,
+          live: Boolean(r.live),
+          selected: Boolean(state.targetThread && matchesTarget(r, state.targetThread)),
+          last_active_min_ago: r.lastActiveMinAgo,
+          recency: r.recency || undefined,
+          latest: r.latest
+        }))
       }
     }
+
+    const workingCount = active.filter(r => r.working).length
+    const duplicateTitles = [...new Set(all.filter(r => r.duplicateTitle).map(r => r.title))]
+    out.counts = {
+      active: active.length,
+      working: workingCount,
+      recent: recent.length,
+      bots: bots.length
+    }
+    out.target_thread = effectiveTarget()
+    if (duplicateTitles.length) {
+      out.ambiguous_titles = duplicateTitles
+    }
+    const summaryParts = []
+    if (workingCount) {
+      summaryParts.push(`${workingCount} working`)
+    }
+    if (active.length) {
+      summaryParts.push(`${active.length} active`)
+    }
+    if (recent.length) {
+      summaryParts.push(`${recent.length} recent`)
+    }
+    if (bots.length) {
+      summaryParts.push(`${bots.length} bot`)
+    }
+    out.summary = summaryParts.length ? summaryParts.join(', ') : 'No threads found.'
 
     return out
   }
 
   async function readThread(args) {
-    const id = String(args.thread_id || '')
-    const limit = Math.max(1, Math.min(Number(args.messages) || 8, 20))
-    const known = threadIndex.get(id) || {}
+    const limit = Math.max(1, Math.min(Number(args && args.messages) || 8, 20))
+    let id = ''
+    let resolved = null
+
+    if ((args && args.thread_id) || (args && args.thread_ref)) {
+      const lookup = await resolveThreadRef(args, { allowOpaqueId: true })
+      if (lookup.ambiguous || lookup.notFound) {
+        return lookup.response
+      }
+      resolved = lookup.thread || null
+      id = (resolved && resolved.id) || lookup.opaqueId || ''
+    } else if (state.targetThread) {
+      resolved = state.targetThread
+      id = state.targetThread.id
+    } else {
+      return { error: 'Tell me which thread to read, or select a target thread first.' }
+    }
+
+    const known = threadIndex.get(id) || resolved || {}
 
     if (known.kind === 'bot' && !known.liveId) {
       return {
         thread_id: id,
         bot: known.title,
+        title: known.displayLabel || known.title,
+        selected: Boolean(state.targetThread && matchesTarget({ id, liveId: known.liveId, storedId: known.storedId }, state.targetThread)),
         note: 'This bot chat is not running right now; this is its latest message.',
-        latest: glClip(known.preview || '', 1200)
+        latest: glClip(known.preview || known.latest || '', 1200)
       }
     }
 
@@ -2114,11 +2752,16 @@ function createGeminiLiveEngine(env) {
           env.rpc('session.active_list', {}, 10000).catch(() => null)
         ])
         const row = ((live && live.sessions) || []).find(s => s.id === liveId)
+        const title = (row && row.title) || known.title || ''
+        const status = row ? row.status : 'unknown'
 
         return {
           thread_id: id,
-          title: (row && row.title) || known.title || '',
-          status: row ? row.status : 'unknown',
+          title,
+          display_label: known.displayLabel || title,
+          status,
+          working: Boolean(GL_BUSY_STATUSES[status]),
+          selected: Boolean(state.targetThread && matchesTarget({ id, liveId, storedId: known.storedId }, state.targetThread)),
           messages: glCondense((history && history.messages) || [], limit)
         }
       } catch (error) {
@@ -2129,12 +2772,23 @@ function createGeminiLiveEngine(env) {
     const storedId = known.storedId || id
     const stored = await env.rest(`/thread/${encodeURIComponent(storedId)}?limit=${limit}`)
 
-    return { thread_id: id, title: stored.title, status: 'not running', messages: stored.messages }
+    return {
+      thread_id: id,
+      title: stored.title || known.title || '',
+      display_label: known.displayLabel || stored.title || known.title || '',
+      status: 'not running',
+      working: false,
+      selected: Boolean(state.targetThread && matchesTarget({ id, storedId }, state.targetThread)),
+      messages: stored.messages
+    }
   }
 
   async function liveIdFor(threadId) {
     const id = String(threadId || '')
     if (!id) {
+      if (state.targetThread) {
+        return liveIdFor(state.targetThread.id)
+      }
       const focus = (env.focus && env.focus()) || {}
 
       return focus.sessionId || ''
@@ -2194,7 +2848,7 @@ function createGeminiLiveEngine(env) {
         (goal ? ` Purpose: ${glClip(goal, 300)}.` : '') +
         ' Use no other tools unless that call needs a required value you can look up. Reply with a short plain summary of its result.'
 
-      return CLIENT_TOOLS.ask_hermes({ request, thread_id: args.thread_id, where: args.where }, item)
+      return CLIENT_TOOLS.ask_hermes({ request, thread_id: args.thread_id, thread_ref: args.thread_ref, where: args.where }, item)
     },
 
     async agents_overview() {
@@ -2234,18 +2888,33 @@ function createGeminiLiveEngine(env) {
       }
 
       const previous = state.delegation
-      if (previous && previous.status === 'working' && !args.thread_id) {
+      const explicitRef = Boolean((args && args.thread_id) || (args && args.thread_ref))
+      if (previous && previous.status === 'working' && !explicitRef) {
         // Never interrupt or pile on: a running job is only changed by a steer the user asked for.
         return {
           status: 'busy',
           working_on: glClip(previous.request, 160),
+          thread_id: previous.sessionId || undefined,
+          thread_title: previous.threadTitle || titleForSession(previous.sessionId) || undefined,
           note: routeOf('message_thread')
             ? `Nothing was sent and the running job continues. If this changes that job, call message_thread with no thread_id. If it is separate, tell the user ${state.agentName} is busy and offer to do it next.`
             : `Nothing was sent and the running job continues. Tell the user ${state.agentName} is busy and offer to do it next.`
         }
       }
 
-      const target = await taskTarget(args, previous)
+      let resolvedThread = null
+      if (explicitRef) {
+        const lookup = await resolveThreadRef(args)
+        if (lookup.ambiguous || lookup.notFound) {
+          return lookup.response
+        }
+        resolvedThread = lookup.thread || null
+      }
+
+      const target = await taskTarget(args, previous, resolvedThread)
+      if (target && target.error) {
+        return { error: target.error }
+      }
 
       if (target.sessionId) {
         const live = await env.rpc('session.active_list', {}, 10000).catch(() => null)
@@ -2254,38 +2923,78 @@ function createGeminiLiveEngine(env) {
         if (row && GL_BUSY_STATUSES[row.status]) {
           return {
             status: 'busy',
+            thread_id: target.sessionId,
+            thread_title: (row && row.title) || target.threadTitle || titleForSession(target.sessionId) || undefined,
             note: 'That chat is in the middle of other work. Ask the user whether to steer it with this request (message_thread mode steer), stop it first, or wait.'
           }
         }
       }
 
       const sessionId = await submitToHermes(target.sessionId, request, target.viaComposer, target.fresh)
-      const delegation = { id: `d${(seq += 1)}`, request, sessionId, status: 'working', lastTool: '', partial: '', result: '', startedAt: glNow(), toolCount: 0 }
+      const threadTitle = target.threadTitle || titleForSession(sessionId) || (target.fresh ? glClip(request, 64) : '')
+      const delegation = { id: `d${(seq += 1)}`, request, sessionId, threadTitle, status: 'working', lastTool: '', partial: '', result: '', startedAt: glNow(), toolCount: 0 }
       set({ delegation })
 
       if (sessionId) {
         startTracking(delegation)
       }
 
-      item.detail = glClip(request, 140)
+      item.detail = glClip(threadTitle ? `${threadTitle} · ${request}` : request, 140)
 
-      return { status: 'started', note: `${state.agentName} is working on it in the background. Its result will arrive as a [Hermes update] message; keep talking with the user meanwhile.` }
+      return {
+        status: 'started',
+        thread_id: sessionId || undefined,
+        thread_title: threadTitle || undefined,
+        note: `${state.agentName} is working on it in the background${threadTitle ? ` (thread “${threadTitle}”)` : ''}. Its result will arrive as a [Hermes update] message; keep talking with the user meanwhile.`
+      }
     },
 
     async check_hermes() {
       const d = state.delegation
+      let workingThreads = []
+      try {
+        const refreshed = await refreshThreads({ scope: 'active' })
+        workingThreads = refreshed.active
+          .filter(r => r.working)
+          .map(r => ({
+            thread_id: r.id,
+            title: r.displayLabel || r.title,
+            status: r.status,
+            on_screen: r.onScreen,
+            selected: Boolean(state.targetThread && matchesTarget(r, state.targetThread)),
+            latest: r.latest
+          }))
+      } catch {
+        workingThreads = state.threads
+          .filter(r => r.working)
+          .map(r => ({ thread_id: r.id, title: r.displayLabel || r.title, status: r.status, latest: r.latest }))
+      }
+
+      const target = effectiveTarget()
+
       if (!d) {
-        return { status: 'idle', note: 'Nothing has been delegated in this call.' }
+        return {
+          status: 'idle',
+          note: workingThreads.length
+            ? `Nothing was delegated directly in this call, but ${workingThreads.length} thread${workingThreads.length === 1 ? ' is' : 's are'} actively running.`
+            : 'Nothing has been delegated in this call.',
+          target_thread: target,
+          working_threads: workingThreads
+        }
       }
 
       return {
         status: d.status,
         request: glClip(d.request, 200),
+        thread_id: d.sessionId || undefined,
+        thread_title: d.threadTitle || titleForSession(d.sessionId) || undefined,
         seconds_running: Math.round(((d.finishedAt || glNow()) - d.startedAt) / 1000),
         current_tool: d.lastTool || null,
         tools_used: d.toolCount || 0,
         partial_answer: d.status === 'working' ? glClip(glPlain(d.partial), 600) : undefined,
-        result: d.status !== 'working' ? d.result : undefined
+        result: d.status !== 'working' ? d.result : undefined,
+        target_thread: target,
+        working_threads: workingThreads
       }
     },
 
@@ -2305,6 +3014,43 @@ function createGeminiLiveEngine(env) {
     },
 
     list_threads: listThreads,
+
+    async select_thread(args) {
+      if (args && args.clear) {
+        setTargetThread(null)
+
+        return {
+          status: 'cleared',
+          target_thread: effectiveTarget(),
+          note: 'Cleared the pinned target thread. Follow-ups now use automatic routing.'
+        }
+      }
+      const lookup = await resolveThreadRef(args)
+      if (lookup.empty) {
+        return {
+          target_thread: effectiveTarget(),
+          note: 'Pass thread_id or thread_ref to switch target thread, or clear=true to reset.'
+        }
+      }
+      if (lookup.ambiguous || lookup.notFound) {
+        return lookup.response
+      }
+      const selected = setTargetThread(lookup.thread)
+
+      return {
+        status: 'selected',
+        target_thread: {
+          thread_id: selected.id,
+          title: selected.displayLabel || selected.title,
+          kind: selected.kind,
+          status: selected.status,
+          working: selected.working,
+          source: 'selected'
+        },
+        note: `Selected “${selected.displayLabel || selected.title}” as the target thread. Confirm this thread by title to the user.`
+      }
+    },
+
     read_thread: readThread,
 
     async message_thread(args) {
@@ -2319,10 +3065,59 @@ function createGeminiLiveEngine(env) {
       }
 
       const job = state.delegation && state.delegation.status === 'working' ? state.delegation : null
-      const sessionId = args.thread_id ? await liveIdFor(args.thread_id) : job && job.sessionId
+      const hasExplicit = Boolean((args && args.thread_id) || (args && args.thread_ref))
+      let sessionId = ''
+      let threadIdOut = ''
+      let threadTitle = ''
+
+      if (hasExplicit) {
+        const lookup = await resolveThreadRef(args)
+        if (lookup.ambiguous || lookup.notFound) {
+          return lookup.response
+        }
+        threadIdOut = lookup.thread.id
+        threadTitle = lookup.thread.displayLabel || lookup.thread.title || ''
+        sessionId = await liveIdFor(lookup.thread.id)
+      } else if (job) {
+        // Guard against ambiguity if the user explicitly pinned a DIFFERENT target thread while a call job is running.
+        const pinned = state.targetThread
+        const pinnedLive = pinned ? pinned.liveId || pinned.id : ''
+        if (pinned && pinnedLive && pinnedLive !== job.sessionId && pinned.storedId !== job.sessionId) {
+          return {
+            status: 'needs_clarification',
+            ambiguous: true,
+            candidates: [
+              {
+                thread_id: job.sessionId,
+                title: job.threadTitle || titleForSession(job.sessionId) || 'Current task',
+                status: 'working',
+                working: true,
+                role: 'running call task',
+                latest: glClip(job.request, 120)
+              },
+              {
+                thread_id: pinned.id,
+                title: pinned.displayLabel || pinned.title,
+                status: pinned.status,
+                working: Boolean(pinned.working),
+                role: 'selected target thread',
+                latest: glClip(pinned.latest || '', 120)
+              }
+            ],
+            note: 'A task is running in one thread while another thread is selected as your target. Do not guess: ask the user which thread they want to message.'
+          }
+        }
+        sessionId = job.sessionId
+        threadIdOut = job.sessionId
+        threadTitle = job.threadTitle || titleForSession(job.sessionId) || ''
+      } else if (state.targetThread) {
+        threadIdOut = state.targetThread.id
+        threadTitle = state.targetThread.displayLabel || state.targetThread.title || ''
+        sessionId = await liveIdFor(state.targetThread.id)
+      }
 
       if (!sessionId) {
-        return { error: args.thread_id ? 'That thread is not running in this app, so it cannot be messaged from here.' : 'Nothing was sent, because Hermes is not working on anything for this call. For a follow-up to its last answer, call ask_hermes with where last_task.' }
+        return { error: hasExplicit ? 'That thread is not running in this app, so it cannot be messaged from here.' : 'Nothing was sent, because Hermes is not working on anything for this call. For a follow-up to its last answer, call ask_hermes with where last_task.' }
       }
       if (!message) {
         return { error: 'message is empty' }
@@ -2332,11 +3127,16 @@ function createGeminiLiveEngine(env) {
       const row = ((live && live.sessions) || []).find(s => s.id === sessionId)
       const running = row ? Boolean(GL_BUSY_STATUSES[row.status]) : false
       const mode = args.mode || 'auto'
+      const resolvedTitle = threadTitle || (row && row.title) || titleForSession(sessionId) || ''
 
       if ((mode === 'steer' || mode === 'auto') && running) {
         const response = await env.rpc('session.steer', { session_id: sessionId, text: message }, 15000)
 
-        return { delivered_as: 'steer', status: response && response.status }
+        return {
+          delivered_as: 'steer',
+          status: response && response.status,
+          ...(resolvedTitle ? { thread_id: threadIdOut || sessionId, thread_title: resolvedTitle } : {})
+        }
       }
 
       if (mode === 'steer') {
@@ -2345,22 +3145,54 @@ function createGeminiLiveEngine(env) {
 
       await env.rpc('prompt.submit', { session_id: sessionId, text: message }, 30000)
 
-      return { delivered_as: 'new_turn', status: 'started' }
+      return {
+        delivered_as: 'new_turn',
+        status: 'started',
+        ...(resolvedTitle ? { thread_id: threadIdOut || sessionId, thread_title: resolvedTitle } : {})
+      }
     },
 
     async stop_thread(args) {
-      const sessionId = await liveIdFor(args.thread_id)
+      let threadId = ''
+      let threadTitle = ''
+
+      if ((args && args.thread_id) || (args && args.thread_ref)) {
+        const lookup = await resolveThreadRef(args)
+        if (lookup.ambiguous || lookup.notFound) {
+          return lookup.response
+        }
+        threadId = lookup.thread.id
+        threadTitle = lookup.thread.displayLabel || lookup.thread.title || ''
+      } else if (state.targetThread) {
+        threadId = state.targetThread.id
+        threadTitle = state.targetThread.displayLabel || state.targetThread.title || ''
+      } else {
+        return { error: 'Specify which thread to stop (thread_id or thread_ref).' }
+      }
+
+      const sessionId = await liveIdFor(threadId)
       if (!sessionId) {
         return { error: 'That thread is not running in this app.' }
       }
 
       const response = await env.rpc('session.interrupt', { session_id: sessionId }, 10000)
 
-      return { status: response && response.status }
+      return {
+        status: response && response.status,
+        ...(threadTitle ? { thread_id: threadId, thread_title: threadTitle } : {})
+      }
     },
 
     async list_subagents(args) {
-      const sessionId = await liveIdFor(args.thread_id)
+      let threadId = ''
+      if ((args && args.thread_id) || (args && args.thread_ref)) {
+        const lookup = await resolveThreadRef(args)
+        if (lookup.ambiguous || lookup.notFound) {
+          return lookup.response
+        }
+        threadId = lookup.thread.id
+      }
+      const sessionId = await liveIdFor(threadId)
       if (!sessionId) {
         return { error: 'That thread is not running in this app.' }
       }
@@ -2391,14 +3223,22 @@ function createGeminiLiveEngine(env) {
         detailed.push(row)
       }
 
-      return { thread_id: args.thread_id || sessionId, subagents: detailed, count: subagents.length }
+      return { thread_id: threadId || sessionId, subagents: detailed, count: subagents.length }
     },
 
     async steer_subagent(args) {
       if (glSecretRequest(args.message || args.guidance || args.text)) {
         return GL_SECRET_REFUSAL
       }
-      const sessionId = await liveIdFor(args.thread_id)
+      let threadId = ''
+      if ((args && args.thread_id) || (args && args.thread_ref)) {
+        const lookup = await resolveThreadRef(args)
+        if (lookup.ambiguous || lookup.notFound) {
+          return lookup.response
+        }
+        threadId = lookup.thread.id
+      }
+      const sessionId = await liveIdFor(threadId)
       const response = await env.rpc('subagent.steer', { session_id: sessionId, subagent_id: String(args.subagent_id || ''), text: glSquash(args.message) }, 15000)
 
       return { status: response && response.status }
@@ -2519,6 +3359,7 @@ function createGeminiLiveEngine(env) {
       await startMic()
       const [context] = await Promise.all([
         env.chatContext ? env.chatContext().catch(() => ({})) : {},
+        refreshThreads({ scope: 'all' }).catch(error => log('debug', `initial threads unavailable: ${(error && error.message) || error}`)),
         loadMcpCatalog(true)
           .then(servers => {
             mcpBrief = servers
@@ -2611,6 +3452,64 @@ function createGeminiLiveEngine(env) {
     return () => listeners.delete(fn)
   }
 
+  async function selectThread(threadOrId) {
+    if (!threadOrId) {
+      return setTargetThread(null, { notify: true })
+    }
+    if (typeof threadOrId === 'object' && threadOrId.id) {
+      return setTargetThread(threadOrId, { notify: true })
+    }
+    const lookup = await resolveThreadRef({ thread_id: String(threadOrId) })
+    if (lookup.thread) {
+      return setTargetThread(lookup.thread, { notify: true })
+    }
+
+    return null
+  }
+
+  function clearTargetThread() {
+    return setTargetThread(null, { notify: true })
+  }
+
+  async function inspectThread(threadId, limit) {
+    return readThread({ thread_id: String(threadId || ''), messages: limit || 6 })
+  }
+
+  async function steerThread(threadId, message, mode) {
+    const clean = glSquash(message)
+    if (!clean) {
+      return { error: 'message is empty' }
+    }
+    const row = findKnownThread(threadId)
+    const label = row && row.working ? 'Steered a thread' : 'Messaged a thread'
+    const item = addActivity('message_thread', label, 'running', glClip(row ? `${row.displayLabel || row.title} · ${clean}` : clean, 140))
+    const result = await CLIENT_TOOLS.message_thread({ thread_id: String(threadId || ''), message: clean, mode: mode || 'auto' })
+    if (result && result.refused) {
+      finishActivity(item, 'error', `Refused (rules): ${glClip(result.reason || '', 140)}`)
+    } else if (result && (result.error || result.ambiguous || result.status === 'not_sent')) {
+      finishActivity(item, 'error', glClip(result.error || result.note || 'Not sent', 140))
+    } else {
+      finishActivity(item, 'done', item.detail)
+      void refreshThreads({ scope: 'active' }).catch(() => undefined)
+    }
+
+    return result
+  }
+
+  async function stopThread(threadId) {
+    const row = findKnownThread(threadId)
+    const item = addActivity('stop_thread', 'Stopped a thread', 'running', glClip((row && (row.displayLabel || row.title)) || String(threadId || ''), 120))
+    const result = await CLIENT_TOOLS.stop_thread({ thread_id: String(threadId || '') })
+    if (result && (result.error || result.ambiguous)) {
+      finishActivity(item, 'error', glClip(result.error || result.note || 'Could not stop thread', 140))
+    } else {
+      finishActivity(item, 'done', item.detail)
+      void refreshThreads({ scope: 'active' }).catch(() => undefined)
+    }
+
+    return result
+  }
+
   return {
     start,
     stop,
@@ -2626,14 +3525,21 @@ function createGeminiLiveEngine(env) {
     cancelHermes: () => CLIENT_TOOLS.cancel_hermes(),
     answerApproval,
     gestureAnswered,
-    _test: { syncApproval, gestureAnswered, listenForApproval, handleFrame, runTool, CLIENT_TOOLS, threadIndex, state, queueNotice, flushNotices, finishDelegation }
+    refreshThreads,
+    selectThread,
+    clearTargetThread,
+    inspectThread,
+    steerThread,
+    stopThread,
+    effectiveTarget,
+    _test: { syncApproval, gestureAnswered, listenForApproval, handleFrame, runTool, CLIENT_TOOLS, threadIndex, state, queueNotice, flushNotices, finishDelegation, effectiveTarget }
   }
 }
 
 const PLUGIN_ID = 'gemini-live'
 const ROUTE = '/gemini-live'
 const STYLE_ID = 'glive-plugin-style'
-const CSS = "/* Gemini Live \u2014 shared styles for the Desktop half and the dashboard tab. Theme tokens only:\n   Desktop exposes --ui-*, the dashboard --color-*; each rule falls back from one to the other. */\n.glive-page {\n  --gl-accent: var(--ui-accent, var(--color-primary));\n  --gl-text: var(--ui-text-primary, var(--color-foreground));\n  --gl-dim: var(--ui-text-tertiary, var(--color-muted-foreground));\n  --gl-line: var(--ui-stroke-tertiary, var(--color-border));\n  --gl-soft: var(--ui-bg-quaternary, var(--color-muted));\n  --gl-red: var(--ui-red, var(--color-destructive));\n  --gl-green: var(--ui-green, var(--color-primary));\n  --gl-yellow: var(--ui-yellow, var(--color-primary));\n  display: grid;\n  grid-template-columns: minmax(18rem, 26rem) minmax(0, 1fr);\n  gap: 1rem;\n  height: 100%;\n  min-height: 0;\n  padding: 1rem;\n  color: var(--gl-text);\n  font-size: 0.8125rem;\n  box-sizing: border-box;\n}\n@media (max-width: 760px) {\n  .glive-page { grid-template-columns: 1fr; overflow: auto; }\n}\n.glive-bar, .glive-status, .glive-composer-btn--live {\n  --gl-accent: var(--ui-accent, var(--color-primary));\n  --gl-text: var(--ui-text-primary, var(--color-foreground));\n  --gl-dim: var(--ui-text-tertiary, var(--color-muted-foreground));\n  --gl-line: var(--ui-stroke-tertiary, var(--color-border));\n  --gl-soft: var(--ui-bg-quaternary, var(--color-muted));\n  --gl-red: var(--ui-red, var(--color-destructive));\n}\n.glive-stage {\n  display: flex;\n  flex-direction: column;\n  align-items: center;\n  gap: 0.75rem;\n  padding: 1.25rem 1rem;\n  border: 1px solid var(--gl-line);\n  border-radius: 10px;\n  min-height: 0;\n  overflow: auto;\n}\n.glive-stage__phase { font-size: 1.05rem; font-weight: 600; letter-spacing: 0.01em; }\n.glive-orb { display: block; flex: none; }\n.glive-controls { display: flex; gap: 0.5rem; margin-top: 0.25rem; }\n.glive-pickers { display: grid; grid-template-columns: 1fr; gap: 0.5rem; width: 100%; margin-top: 0.5rem; }\n.glive-field { display: grid; grid-template-columns: 4.5rem minmax(0, 1fr); align-items: center; gap: 0.5rem; }\n.glive-field__label { color: var(--gl-dim); font-size: 0.75rem; }\n.glive-select { width: 100%; min-width: 0; }\n.glive-native-select {\n  width: 100%; min-width: 0; padding: 0.3rem 0.4rem; border-radius: 6px;\n  border: 1px solid var(--gl-line); background: transparent; color: var(--gl-text); font: inherit;\n}\n.glive-type { width: 100%; }\n.glive-input {\n  width: 100%; box-sizing: border-box; padding: 0.45rem 0.6rem; border-radius: 6px;\n  border: 1px solid var(--gl-line); background: transparent; color: var(--gl-text); font: inherit; outline: none;\n}\n.glive-input:focus { border-color: var(--gl-accent); }\n.glive-setup {\n  display: flex; flex-direction: column; align-items: center; gap: 0.4rem; text-align: center;\n  padding: 0.75rem; border-radius: 8px; background: var(--gl-soft); width: 100%; box-sizing: border-box;\n}\n.glive-error { color: var(--gl-red); text-align: center; max-width: 24rem; }\n.glive-side {\n  display: flex; flex-direction: column; min-height: 0; border: 1px solid var(--gl-line); border-radius: 10px; overflow: hidden;\n}\n.glive-tabs { display: flex; gap: 0.25rem; padding: 0.4rem; border-bottom: 1px solid var(--gl-line); }\n.glive-tab {\n  border: 0; background: transparent; color: var(--gl-dim); font: inherit; padding: 0.3rem 0.7rem;\n  border-radius: 6px; cursor: pointer;\n}\n.glive-tab:hover { color: var(--gl-text); background: var(--gl-soft); }\n.glive-tab--on { color: var(--gl-text); background: var(--gl-soft); font-weight: 600; }\n.glive-scroll { flex: 1; min-height: 0; overflow: auto; padding: 0.75rem; display: flex; flex-direction: column; gap: 0.5rem; }\n.glive-empty { padding: 2rem 1rem; color: var(--gl-dim); text-align: center; }\n.glive-line { display: grid; grid-template-columns: 4rem minmax(0, 1fr); gap: 0.5rem; line-height: 1.45; }\n.glive-line__who { color: var(--gl-dim); font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.04em; padding-top: 0.1rem; }\n.glive-line--assistant .glive-line__who { color: var(--gl-accent); }\n.glive-line--system .glive-line__text { color: var(--gl-dim); font-style: italic; }\n.glive-card { border: 1px solid var(--gl-line); border-radius: 8px; padding: 0.6rem 0.7rem; display: flex; flex-direction: column; gap: 0.35rem; }\n.glive-card--working { border-color: color-mix(in srgb, var(--gl-accent) 55%, transparent); }\n.glive-card--failed { border-color: color-mix(in srgb, var(--gl-red) 55%, transparent); }\n.glive-card__head { display: flex; align-items: center; gap: 0.4rem; }\n.glive-card__head > button { margin-left: auto; }\n.glive-card__req { color: var(--gl-text); }\n.glive-card__result { color: var(--gl-dim); white-space: pre-wrap; max-height: 12rem; overflow: auto; }\n.glive-act { display: flex; align-items: center; gap: 0.45rem; min-width: 0; }\n.glive-act--error { color: var(--gl-red); }\n.glive-thread { display: flex; gap: 0.55rem; align-items: flex-start; padding: 0.35rem 0.2rem; border-bottom: 1px solid var(--gl-line); }\n.glive-thread__body { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 0.15rem; }\n.glive-thread__title { display: flex; gap: 0.5rem; align-items: baseline; justify-content: space-between; min-width: 0; }\n.glive-strong { font-weight: 600; }\n.glive-dim { color: var(--gl-dim); }\n.glive-small { font-size: 0.72rem; }\n.glive-mono { font-variant-numeric: tabular-nums; }\n.glive-ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }\n.glive-dot {\n  display: inline-block; flex: none; width: 0.5rem; height: 0.5rem; border-radius: 50%;\n  background: var(--gl-accent); margin-top: 0.3rem;\n  animation: glive-pulse 1.6s ease-in-out infinite;\n}\n.glive-dot--muted { background: var(--gl-dim); animation: none; }\n.glive-dot--idle { background: var(--gl-dim); animation: none; }\n.glive-dot--bot { background: var(--ui-purple, var(--gl-accent)); animation: none; }\n.glive-dot--busy { background: var(--ui-green, var(--gl-accent)); }\n@keyframes glive-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }\n\n/* composer bar (Desktop) */\n.glive-bar {\n  display: flex; align-items: center; gap: 0.55rem; padding: 0.35rem 0.5rem; margin: 0 0 0.35rem;\n  border-radius: 8px; background: color-mix(in srgb, var(--gl-accent) 9%, transparent);\n  border: 1px solid color-mix(in srgb, var(--gl-accent) 28%, transparent); color: var(--gl-text);\n  font-size: 0.75rem; min-width: 0;\n}\n.glive-bar--error {\n  background: color-mix(in srgb, var(--gl-red) 9%, transparent);\n  border-color: color-mix(in srgb, var(--gl-red) 30%, transparent);\n}\n.glive-bar__text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.glive-bar__body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 0.05rem; }\n.glive-bar__status { display: flex; gap: 0.35rem; align-items: baseline; }\n.glive-bar__caption { color: var(--gl-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.glive-chip {\n  display: inline-flex; align-items: center; gap: 0.3rem; padding: 0.1rem 0.45rem; border-radius: 999px;\n  background: var(--gl-soft); color: var(--gl-text); white-space: nowrap; max-width: 14rem; overflow: hidden;\n}\n.glive-icon--danger { color: var(--gl-red) !important; }\n.glive-icon--warn { color: var(--ui-yellow, var(--gl-accent)) !important; }\n.glive-composer-btn--live { color: var(--gl-accent) !important; animation: glive-pulse 1.6s ease-in-out infinite; }\n.glive-status {\n  display: inline-flex; align-items: center; gap: 0.3rem; border: 0; background: transparent; cursor: pointer;\n  color: var(--gl-text); font: inherit; font-size: 0.6875rem; padding: 0 0.4rem;\n}\n.glive-status .glive-dot { margin-top: 0; width: 0.4rem; height: 0.4rem; }\n\n.glive-card__approval { display: grid; gap: 6px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--ui-border, rgba(127,127,127,.25)); }\n.glive-card__actions { display: flex; gap: 8px; }\n.glive-thread--open { cursor: pointer; border-radius: 6px; }\n.glive-thread--open:hover { background: var(--ui-hover, rgba(127,127,127,.1)); }\n"
+const CSS = "/* Gemini Live \u2014 shared styles for the Desktop half and the dashboard tab. Theme tokens only:\n   Desktop exposes --ui-*, the dashboard --color-*; each rule falls back from one to the other. */\n.glive-page {\n  --gl-accent: var(--ui-accent, var(--color-primary));\n  --gl-text: var(--ui-text-primary, var(--color-foreground));\n  --gl-dim: var(--ui-text-tertiary, var(--color-muted-foreground));\n  --gl-line: var(--ui-stroke-tertiary, var(--color-border));\n  --gl-soft: var(--ui-bg-quaternary, var(--color-muted));\n  --gl-red: var(--ui-red, var(--color-destructive));\n  --gl-green: var(--ui-green, var(--color-primary));\n  --gl-yellow: var(--ui-yellow, var(--color-primary));\n  display: grid;\n  grid-template-columns: minmax(18rem, 26rem) minmax(0, 1fr);\n  gap: 1rem;\n  height: 100%;\n  min-height: 0;\n  padding: 1rem;\n  color: var(--gl-text);\n  font-size: 0.8125rem;\n  box-sizing: border-box;\n}\n@media (max-width: 760px) {\n  .glive-page { grid-template-columns: 1fr; overflow: auto; }\n}\n.glive-bar, .glive-status, .glive-composer-btn--live {\n  --gl-accent: var(--ui-accent, var(--color-primary));\n  --gl-text: var(--ui-text-primary, var(--color-foreground));\n  --gl-dim: var(--ui-text-tertiary, var(--color-muted-foreground));\n  --gl-line: var(--ui-stroke-tertiary, var(--color-border));\n  --gl-soft: var(--ui-bg-quaternary, var(--color-muted));\n  --gl-red: var(--ui-red, var(--color-destructive));\n}\n.glive-stage {\n  display: flex;\n  flex-direction: column;\n  align-items: center;\n  gap: 0.75rem;\n  padding: 1.25rem 1rem;\n  border: 1px solid var(--gl-line);\n  border-radius: 10px;\n  min-height: 0;\n  overflow: auto;\n}\n.glive-stage__phase { font-size: 1.05rem; font-weight: 600; letter-spacing: 0.01em; }\n.glive-orb { display: block; flex: none; }\n.glive-controls { display: flex; gap: 0.5rem; margin-top: 0.25rem; }\n.glive-pickers { display: grid; grid-template-columns: 1fr; gap: 0.5rem; width: 100%; margin-top: 0.5rem; }\n.glive-field { display: grid; grid-template-columns: 4.5rem minmax(0, 1fr); align-items: center; gap: 0.5rem; }\n.glive-field__label { color: var(--gl-dim); font-size: 0.75rem; }\n.glive-select { width: 100%; min-width: 0; }\n.glive-native-select {\n  width: 100%; min-width: 0; padding: 0.3rem 0.4rem; border-radius: 6px;\n  border: 1px solid var(--gl-line); background: transparent; color: var(--gl-text); font: inherit;\n}\n.glive-type { width: 100%; }\n.glive-input {\n  width: 100%; box-sizing: border-box; padding: 0.45rem 0.6rem; border-radius: 6px;\n  border: 1px solid var(--gl-line); background: transparent; color: var(--gl-text); font: inherit; outline: none;\n}\n.glive-input:focus { border-color: var(--gl-accent); }\n.glive-setup {\n  display: flex; flex-direction: column; align-items: center; gap: 0.4rem; text-align: center;\n  padding: 0.75rem; border-radius: 8px; background: var(--gl-soft); width: 100%; box-sizing: border-box;\n}\n.glive-error { color: var(--gl-red); text-align: center; max-width: 24rem; }\n.glive-side {\n  display: flex; flex-direction: column; min-height: 0; border: 1px solid var(--gl-line); border-radius: 10px; overflow: hidden;\n}\n.glive-tabs { display: flex; gap: 0.25rem; padding: 0.4rem; border-bottom: 1px solid var(--gl-line); }\n.glive-tab {\n  border: 0; background: transparent; color: var(--gl-dim); font: inherit; padding: 0.3rem 0.7rem;\n  border-radius: 6px; cursor: pointer;\n}\n.glive-tab:hover { color: var(--gl-text); background: var(--gl-soft); }\n.glive-tab--on { color: var(--gl-text); background: var(--gl-soft); font-weight: 600; }\n.glive-scroll { flex: 1; min-height: 0; overflow: auto; padding: 0.75rem; display: flex; flex-direction: column; gap: 0.5rem; }\n.glive-empty { padding: 2rem 1rem; color: var(--gl-dim); text-align: center; }\n.glive-line { display: grid; grid-template-columns: 4rem minmax(0, 1fr); gap: 0.5rem; line-height: 1.45; }\n.glive-line__who { color: var(--gl-dim); font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.04em; padding-top: 0.1rem; }\n.glive-line--assistant .glive-line__who { color: var(--gl-accent); }\n.glive-line--system .glive-line__text { color: var(--gl-dim); font-style: italic; }\n.glive-card { border: 1px solid var(--gl-line); border-radius: 8px; padding: 0.6rem 0.7rem; display: flex; flex-direction: column; gap: 0.35rem; }\n.glive-card--working { border-color: color-mix(in srgb, var(--gl-accent) 55%, transparent); }\n.glive-card--failed { border-color: color-mix(in srgb, var(--gl-red) 55%, transparent); }\n.glive-card__head { display: flex; align-items: center; gap: 0.4rem; }\n.glive-card__head > button { margin-left: auto; }\n.glive-card__req { color: var(--gl-text); }\n.glive-card__result { color: var(--gl-dim); white-space: pre-wrap; max-height: 12rem; overflow: auto; }\n.glive-act { display: flex; align-items: center; gap: 0.45rem; min-width: 0; }\n.glive-act--error { color: var(--gl-red); }\n.glive-thread { display: flex; gap: 0.55rem; align-items: flex-start; padding: 0.5rem 0.45rem; border-bottom: 1px solid var(--gl-line); border-radius: 6px; }\n.glive-thread--target { background: color-mix(in srgb, var(--gl-accent) 9%, transparent); border-color: color-mix(in srgb, var(--gl-accent) 30%, transparent); }\n.glive-thread--working { border-left: 2px solid var(--gl-green); padding-left: 0.5rem; }\n.glive-thread__body { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 0.25rem; }\n.glive-thread__title { display: flex; gap: 0.4rem; align-items: center; justify-content: space-between; min-width: 0; flex-wrap: wrap; }\n.glive-thread__heading { display: flex; align-items: baseline; gap: 0.35rem; min-width: 0; flex: 1; }\n.glive-thread__meta { display: flex; align-items: center; gap: 0.3rem; flex-wrap: wrap; flex: none; }\n.glive-thread__actions { display: flex; gap: 0.3rem; flex-wrap: wrap; margin-top: 0.15rem; align-items: center; }\n.glive-thread__btn {\n  border: 1px solid var(--gl-line); background: transparent; color: var(--gl-text); font: inherit;\n  font-size: 0.7rem; padding: 0.14rem 0.45rem; border-radius: 5px; cursor: pointer; line-height: 1.3;\n}\n.glive-thread__btn:hover:not(:disabled) { background: var(--gl-soft); }\n.glive-thread__btn:disabled { opacity: 0.5; cursor: default; }\n.glive-thread__btn--on {\n  border-color: color-mix(in srgb, var(--gl-accent) 55%, transparent);\n  background: color-mix(in srgb, var(--gl-accent) 14%, transparent);\n  color: var(--gl-accent); font-weight: 600;\n}\n.glive-thread__btn--danger {\n  border-color: color-mix(in srgb, var(--gl-red) 55%, transparent);\n  color: var(--gl-red);\n}\n.glive-thread__btn--danger:hover:not(:disabled) { background: color-mix(in srgb, var(--gl-red) 12%, transparent); }\n.glive-badge {\n  display: inline-flex; align-items: center; padding: 0.05rem 0.35rem; border-radius: 999px;\n  font-size: 0.66rem; background: var(--gl-soft); color: var(--gl-dim); white-space: nowrap;\n}\n.glive-badge--accent {\n  background: color-mix(in srgb, var(--gl-accent) 16%, transparent);\n  color: var(--gl-accent); font-weight: 600;\n}\n.glive-badge--busy {\n  background: color-mix(in srgb, var(--gl-green) 16%, transparent);\n  color: var(--gl-green); font-weight: 600;\n}\n.glive-target-strip {\n  display: flex; align-items: center; gap: 0.45rem; width: 100%; box-sizing: border-box;\n  padding: 0.45rem 0.6rem; border-radius: 8px; border: 1px solid var(--gl-line);\n  background: var(--gl-soft); font-size: 0.74rem; min-width: 0;\n}\n.glive-target-strip--pinned {\n  border-color: color-mix(in srgb, var(--gl-accent) 42%, transparent);\n  background: color-mix(in srgb, var(--gl-accent) 8%, transparent);\n}\n.glive-target-strip__info { display: flex; flex-direction: column; gap: 0.08rem; min-width: 0; flex: 1; }\n.glive-target-strip__row { display: flex; align-items: center; gap: 0.35rem; min-width: 0; }\n.glive-target-strip__actions { display: flex; gap: 0.25rem; flex: none; }\n.glive-threads-bar {\n  display: flex; flex-direction: column; gap: 0.4rem; padding: 0.5rem 0.75rem;\n  border-bottom: 1px solid var(--gl-line);\n}\n.glive-threads-bar__top { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }\n.glive-threads-filters { display: flex; align-items: center; gap: 0.25rem; flex-wrap: wrap; }\n.glive-threads-filter {\n  border: 0; background: transparent; color: var(--gl-dim); font: inherit; font-size: 0.72rem;\n  padding: 0.16rem 0.45rem; border-radius: 5px; cursor: pointer;\n}\n.glive-threads-filter:hover { color: var(--gl-text); background: var(--gl-soft); }\n.glive-threads-filter--on { color: var(--gl-text); background: var(--gl-soft); font-weight: 600; }\n.glive-thread-panel {\n  margin-top: 0.3rem; padding: 0.45rem 0.55rem; border-radius: 6px;\n  background: var(--gl-soft); border: 1px solid var(--gl-line);\n  display: flex; flex-direction: column; gap: 0.3rem; font-size: 0.74rem;\n}\n.glive-thread-panel__head { display: flex; align-items: center; justify-content: space-between; gap: 0.4rem; }\n.glive-thread-panel__msg { display: flex; gap: 0.4rem; line-height: 1.35; }\n.glive-thread-panel__who { color: var(--gl-dim); font-size: 0.68rem; text-transform: uppercase; min-width: 2.8rem; flex: none; }\n.glive-thread-form { display: flex; gap: 0.35rem; margin-top: 0.25rem; align-items: center; }\n.glive-thread-form .glive-input { padding: 0.28rem 0.45rem; font-size: 0.74rem; }\n.glive-thread-feedback { font-size: 0.72rem; color: var(--gl-dim); }\n.glive-thread-feedback--error { color: var(--gl-red); }\n.glive-tab-badge {\n  display: inline-flex; align-items: center; justify-content: center; margin-left: 0.35rem;\n  padding: 0 0.35rem; min-width: 1rem; height: 1rem; border-radius: 999px; font-size: 0.66rem;\n  background: color-mix(in srgb, var(--gl-green) 20%, transparent); color: var(--gl-green); font-weight: 600;\n}\n.glive-strong { font-weight: 600; }\n.glive-dim { color: var(--gl-dim); }\n.glive-small { font-size: 0.72rem; }\n.glive-mono { font-variant-numeric: tabular-nums; }\n.glive-ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }\n.glive-dot {\n  display: inline-block; flex: none; width: 0.5rem; height: 0.5rem; border-radius: 50%;\n  background: var(--gl-accent); margin-top: 0.3rem;\n  animation: glive-pulse 1.6s ease-in-out infinite;\n}\n.glive-dot--muted { background: var(--gl-dim); animation: none; }\n.glive-dot--idle { background: var(--gl-dim); animation: none; }\n.glive-dot--accent { background: var(--gl-accent); animation: none; }\n.glive-dot--bot { background: var(--ui-purple, var(--gl-accent)); animation: none; }\n.glive-dot--busy { background: var(--ui-green, var(--gl-accent)); }\n@keyframes glive-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }\n\n/* composer bar (Desktop) */\n.glive-bar {\n  display: flex; align-items: center; gap: 0.55rem; padding: 0.35rem 0.5rem; margin: 0 0 0.35rem;\n  border-radius: 8px; background: color-mix(in srgb, var(--gl-accent) 9%, transparent);\n  border: 1px solid color-mix(in srgb, var(--gl-accent) 28%, transparent); color: var(--gl-text);\n  font-size: 0.75rem; min-width: 0;\n}\n.glive-bar--error {\n  background: color-mix(in srgb, var(--gl-red) 9%, transparent);\n  border-color: color-mix(in srgb, var(--gl-red) 30%, transparent);\n}\n.glive-bar__text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.glive-bar__body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 0.05rem; }\n.glive-bar__status { display: flex; gap: 0.35rem; align-items: baseline; }\n.glive-bar__caption { color: var(--gl-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.glive-chip {\n  display: inline-flex; align-items: center; gap: 0.3rem; padding: 0.1rem 0.45rem; border-radius: 999px;\n  background: var(--gl-soft); color: var(--gl-text); white-space: nowrap; max-width: 14rem; overflow: hidden;\n}\n.glive-icon--danger { color: var(--gl-red) !important; }\n.glive-icon--warn { color: var(--ui-yellow, var(--gl-accent)) !important; }\n.glive-composer-btn--live { color: var(--gl-accent) !important; animation: glive-pulse 1.6s ease-in-out infinite; }\n.glive-status {\n  display: inline-flex; align-items: center; gap: 0.3rem; border: 0; background: transparent; cursor: pointer;\n  color: var(--gl-text); font: inherit; font-size: 0.6875rem; padding: 0 0.4rem;\n}\n.glive-status .glive-dot { margin-top: 0; width: 0.4rem; height: 0.4rem; }\n\n.glive-card__approval { display: grid; gap: 6px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--ui-border, rgba(127,127,127,.25)); }\n.glive-card__actions { display: flex; gap: 8px; }\n.glive-thread--open { cursor: pointer; border-radius: 6px; }\n.glive-thread--open:hover { background: var(--ui-hover, rgba(127,127,127,.1)); }\n"
 
 const $call = atom(null)
 const $status = atom(null)
@@ -2946,6 +3852,7 @@ function CallBar() {
 
   const caption = latestCaption(call)
   const d = call.delegation
+  const pinned = call.targetThread
 
   return jsxs('div', {
     className: 'glive-bar',
@@ -2969,9 +3876,21 @@ function CallBar() {
           })
         ]
       }),
+      pinned
+        ? jsx(Tip, {
+            label: `Follow-ups target “${pinned.displayLabel || pinned.title}”. Click to manage threads.`,
+            children: jsx('button', {
+              className: 'glive-chip',
+              onClick: () => host.navigate(ROUTE),
+              style: { border: 0, cursor: 'pointer', font: 'inherit' },
+              type: 'button',
+              children: jsx('span', { className: 'glive-ellipsis', children: `Target · ${pinned.title}` })
+            })
+          })
+        : null,
       d && d.status === 'working'
         ? jsx(Tip, {
-            label: d.request,
+            label: d.threadTitle ? `${d.threadTitle}: ${d.request}` : d.request,
             children: jsxs('div', {
               className: 'glive-chip',
               children: [jsx(Codicon, { name: 'loading', size: '0.75rem', spinning: true }), jsx('span', { children: d.lastTool ? `${call.agentName} · ${d.lastTool}` : `${call.agentName} working` })]
@@ -3080,6 +3999,7 @@ function Activity({ call }) {
                 children: [
                   jsx(Codicon, { name: d.status === 'working' ? 'loading' : d.status === 'done' ? 'check' : 'error', size: '0.85rem', spinning: d.status === 'working' }),
                   jsx('span', { className: 'glive-strong', children: `${call.agentName} ${d.status === 'working' ? 'is working' : d.status === 'done' ? 'finished' : 'stopped'}` }),
+                  d.threadTitle ? jsx('span', { className: 'glive-badge glive-ellipsis', children: d.threadTitle }) : null,
                   d.status === 'working'
                     ? jsx(Button, { onClick: () => void getEngine().cancelHermes(), size: 'xs', type: 'button', variant: 'secondary', children: 'Stop' })
                     : null
@@ -3129,98 +4049,426 @@ function Activity({ call }) {
   })
 }
 
-function Threads({ visible }) {
-  const [rows, setRows] = useState(null)
+function targetSourceLabel(source) {
+  if (source === 'selected') return 'Selected'
+  if (source === 'running_task') return 'Running task'
+  if (source === 'open_chat') return 'On screen'
+  if (source === 'last_task') return 'Last task'
+  return 'Auto'
+}
+
+function TargetStrip({ call, onOpenThreads }) {
+  const eng = getEngine()
+  const target = eng.effectiveTarget()
+  const pinned = Boolean(call && call.targetThread)
+
+  return jsxs('div', {
+    className: pinned ? 'glive-target-strip glive-target-strip--pinned' : 'glive-target-strip',
+    children: [
+      jsx('span', {
+        className: `glive-dot glive-dot--${target && target.working ? 'busy' : pinned ? 'accent' : 'idle'}`,
+        style: { marginTop: 0 }
+      }),
+      jsxs('div', {
+        className: 'glive-target-strip__info',
+        children: [
+          jsxs('div', {
+            className: 'glive-target-strip__row',
+            children: [
+              jsx('span', { className: 'glive-dim', children: 'Follow-ups:' }),
+              jsx('span', { className: 'glive-strong glive-ellipsis', children: target ? target.title : 'New thread when needed' })
+            ]
+          }),
+          target
+            ? jsx('span', { className: 'glive-dim glive-small', children: `${targetSourceLabel(target.source)} · ${target.working ? 'working' : target.status}` })
+            : null
+        ]
+      }),
+      jsxs('div', {
+        className: 'glive-target-strip__actions',
+        children: [
+          pinned
+            ? jsx('button', {
+                className: 'glive-thread__btn',
+                onClick: () => eng.clearTargetThread(),
+                type: 'button',
+                children: 'Clear'
+              })
+            : null,
+          jsx('button', {
+            className: 'glive-thread__btn',
+            onClick: onOpenThreads,
+            type: 'button',
+            children: 'Threads'
+          })
+        ]
+      })
+    ]
+  })
+}
+
+function Threads({ visible, call, live }) {
+  const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
+  const [scope, setScope] = useState('all')
+  const [filter, setFilter] = useState('')
+  const [expandedId, setExpandedId] = useState('')
+  const [progressById, setProgressById] = useState({})
+  const [steerId, setSteerId] = useState('')
+  const [steerText, setSteerText] = useState('')
+  const [confirmStopId, setConfirmStopId] = useState('')
+  const [busyId, setBusyId] = useState('')
+  const [feedback, setFeedback] = useState({})
+
+  const load = async () => {
+    setLoading(true)
+    try {
+      await getEngine().refreshThreads({ scope: 'all' })
+      setError('')
+    } catch (err) {
+      setError((err && err.message) || String(err))
+    } finally {
+      setLoading(false)
+    }
+  }
 
   useEffect(() => {
     if (!visible) {
       return undefined
     }
-
-    let stop = false
-    const load = async () => {
-      try {
-        const [live, roster] = await Promise.all([
-          host.request('session.active_list', { current_session_id: host.state.focusedSessionId.get() || null }, 10000),
-          host.request('profiles.list', { include_sessions: true }, 15000).catch(() => null)
-        ])
-        const threads = ((live && live.sessions) || []).map(s => ({ id: s.id, storedId: s.session_key || s.id, title: s.title || 'Untitled', status: s.status, preview: s.preview, current: s.current, bot: '' }))
-        const bots = ((roster && roster.profiles) || [])
-          .filter(p => !p.is_default && p.canonical_session)
-          .map(p => ({ id: `bot:${p.name}`, storedId: p.canonical_session.resolved_id || p.canonical_session.id, title: p.display_name || p.name, status: 'bot', preview: p.canonical_session.preview, bot: p.name }))
-        if (!stop) {
-          setRows([...threads, ...bots])
-          setError('')
-        }
-      } catch (err) {
-        if (!stop) {
-          setError((err && err.message) || String(err))
-        }
-      }
-    }
-
     void load()
-    const id = window.setInterval(load, 5000)
+    const id = window.setInterval(() => void getEngine().refreshThreads({ scope: 'all' }).catch(() => undefined), 5000)
 
-    return () => {
-      stop = true
-      window.clearInterval(id)
-    }
+    return () => window.clearInterval(id)
   }, [visible])
 
+  const rows = (call && call.threads) || []
+  const target = call && call.targetThread
+  const delegation = call && call.delegation
+  const workingCount = rows.filter(r => r.working).length
+  const activeCount = rows.filter(r => r.kind === 'active').length
+  const recentCount = rows.filter(r => r.kind === 'recent').length
+  const botCount = rows.filter(r => r.kind === 'bot').length
+  const q = filter.trim().toLowerCase()
+  const shown = rows.filter(r => {
+    if (scope !== 'all' && r.kind !== scope) {
+      return false
+    }
+    if (!q) {
+      return true
+    }
+
+    return `${r.title} ${r.displayLabel || ''} ${r.latest || ''} ${r.status || ''}`.toLowerCase().includes(q)
+  })
+
   const open = row => {
-    const options = row.bot ? { awaitHydration: true, forceResume: true, profile: row.bot } : {}
-    Promise.resolve(host.openSession(row.storedId, options)).catch(err => setError((err && err.message) || String(err)))
+    const options = row.profile ? { awaitHydration: true, forceResume: true, profile: row.profile } : {}
+    Promise.resolve(host.openSession(row.storedId || row.id, options)).catch(err => setError((err && err.message) || String(err)))
   }
 
-  if (error) {
-    return jsx('div', { className: 'glive-empty', children: error })
+  const isSelected = row =>
+    Boolean(target && (row.id === target.id || (row.liveId && target.liveId && row.liveId === target.liveId) || (row.storedId && target.storedId && row.storedId === target.storedId)))
+
+  const isCurrentTask = row => Boolean(delegation && delegation.status === 'working' && (row.id === delegation.sessionId || row.liveId === delegation.sessionId))
+
+  const loadProgress = async row => {
+    setProgressById(prev => ({ ...prev, [row.id]: { loading: true } }))
+    try {
+      const data = await getEngine().inspectThread(row.id, 6)
+      setProgressById(prev => ({ ...prev, [row.id]: { loading: false, data } }))
+    } catch (err) {
+      setProgressById(prev => ({ ...prev, [row.id]: { loading: false, error: (err && err.message) || String(err) } }))
+    }
   }
 
-  if (!rows) {
-    return jsx('div', { className: 'glive-empty', children: 'Loading threads…' })
+  const toggleProgress = async row => {
+    if (expandedId === row.id) {
+      setExpandedId('')
+      return
+    }
+    setExpandedId(row.id)
+    await loadProgress(row)
   }
 
-  if (!rows.length) {
-    return jsx('div', { className: 'glive-empty', children: 'No threads are running.' })
+  const sendSteer = async row => {
+    const text = steerText.trim()
+    if (!text) return
+    setBusyId(row.id)
+    try {
+      const res = await getEngine().steerThread(row.id, text, 'auto')
+      if (res && (res.error || res.refused || res.ambiguous || res.status === 'not_sent')) {
+        setFeedback(prev => ({ ...prev, [row.id]: { error: true, text: res.reason || res.error || res.note || 'Could not send.' } }))
+      } else {
+        setFeedback(prev => ({ ...prev, [row.id]: { error: false, text: res && res.delivered_as === 'steer' ? 'Steered running turn.' : 'Sent follow-up.' } }))
+        setSteerText('')
+        setSteerId('')
+      }
+    } finally {
+      setBusyId('')
+    }
   }
 
-  return jsx('div', {
-    className: 'glive-scroll',
-    children: rows.map(r =>
-      jsxs(
-        'div',
-        {
-          className: 'glive-thread glive-thread--open',
-          onClick: () => open(r),
-          onKeyDown: event => {
-            if (event.key === 'Enter') {
-              open(r)
-            }
-          },
-          role: 'button',
-          tabIndex: 0,
-          children: [
-            jsx('span', { className: `glive-dot glive-dot--${GL_BUSY_STATUSES[r.status] ? 'busy' : r.status === 'bot' ? 'bot' : 'idle'}` }),
-            jsxs('div', {
-              className: 'glive-thread__body',
-              children: [
-                jsxs('div', {
-                  className: 'glive-thread__title',
+  const confirmStop = async row => {
+    setBusyId(row.id)
+    try {
+      const res = await getEngine().stopThread(row.id)
+      if (res && res.error) {
+        setFeedback(prev => ({ ...prev, [row.id]: { error: true, text: res.error } }))
+      } else {
+        setFeedback(prev => ({ ...prev, [row.id]: { error: false, text: 'Stop requested.' } }))
+      }
+      setConfirmStopId('')
+    } finally {
+      setBusyId('')
+    }
+  }
+
+  const summaryBits = []
+  if (workingCount) summaryBits.push(`${workingCount} running`)
+  if (activeCount) summaryBits.push(`${activeCount} active`)
+  if (recentCount) summaryBits.push(`${recentCount} recent`)
+  if (botCount) summaryBits.push(`${botCount} bot${botCount === 1 ? '' : 's'}`)
+
+  return jsxs('div', {
+    style: { display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 },
+    children: [
+      jsxs('div', {
+        className: 'glive-threads-bar',
+        children: [
+          jsxs('div', {
+            className: 'glive-threads-bar__top',
+            children: [
+              jsx('span', { className: 'glive-dim glive-small', children: summaryBits.length ? summaryBits.join(' · ') : 'No threads yet' }),
+              jsx('button', { className: 'glive-thread__btn', disabled: loading, onClick: () => void load(), type: 'button', children: loading ? 'Refreshing…' : 'Refresh' })
+            ]
+          }),
+          jsxs('div', {
+            className: 'glive-threads-filters',
+            children: [
+              ['all', `All (${rows.length})`],
+              ['active', `Active (${activeCount})`],
+              ['recent', `Recent (${recentCount})`],
+              ['bot', `Bots (${botCount})`]
+            ].map(([id, label]) =>
+              jsx(
+                'button',
+                {
+                  className: scope === id ? 'glive-threads-filter glive-threads-filter--on' : 'glive-threads-filter',
+                  onClick: () => setScope(id),
+                  type: 'button',
+                  children: label
+                },
+                id
+              )
+            )
+          }),
+          rows.length >= 3
+            ? jsx('input', {
+                className: 'glive-input',
+                onChange: e => setFilter(e.target.value),
+                placeholder: 'Filter threads by title or activity…',
+                style: { padding: '0.28rem 0.5rem', fontSize: '0.74rem' },
+                value: filter
+              })
+            : null
+        ]
+      }),
+      error ? jsx('div', { className: 'glive-empty', children: error }) : null,
+      !error && !rows.length && loading ? jsx('div', { className: 'glive-empty', children: 'Loading threads…' }) : null,
+      !error && !rows.length && !loading ? jsx('div', { className: 'glive-empty', children: 'No threads are running.' }) : null,
+      !error && rows.length && !shown.length ? jsx('div', { className: 'glive-empty', children: 'No threads match this filter.' }) : null,
+      !error && shown.length
+        ? jsx('div', {
+            className: 'glive-scroll',
+            children: shown.map(r => {
+              const selected = isSelected(r)
+              const currentTask = isCurrentTask(r)
+              const progress = progressById[r.id]
+              const note = feedback[r.id]
+              const canMessage = r.kind !== 'bot' || Boolean(r.liveId)
+              const cls = `glive-thread${selected ? ' glive-thread--target' : ''}${r.working ? ' glive-thread--working' : ''}`
+
+              return jsxs(
+                'div',
+                {
+                  className: cls,
                   children: [
-                    jsx('span', { className: 'glive-strong glive-ellipsis', children: r.title }),
-                    jsx('span', { className: 'glive-dim', children: r.bot ? 'bot chat' : r.current ? `${r.status} · on screen` : r.status })
+                    jsx('span', { className: `glive-dot glive-dot--${r.working ? 'busy' : r.kind === 'bot' ? 'bot' : 'idle'}` }),
+                    jsxs('div', {
+                      className: 'glive-thread__body',
+                      children: [
+                        jsxs('div', {
+                          className: 'glive-thread__title',
+                          children: [
+                            jsxs('div', {
+                              className: 'glive-thread__heading',
+                              children: [
+                                jsx('span', { className: 'glive-strong glive-ellipsis', children: r.title }),
+                                r.duplicateTitle && r.disambiguator ? jsx('span', { className: 'glive-badge', children: r.disambiguator }) : null
+                              ]
+                            }),
+                            jsxs('div', {
+                              className: 'glive-thread__meta',
+                              children: [
+                                selected ? jsx('span', { className: 'glive-badge glive-badge--accent', children: 'Target' }) : null,
+                                currentTask ? jsx('span', { className: 'glive-badge glive-badge--busy', children: 'This call' }) : null,
+                                r.onScreen ? jsx('span', { className: 'glive-badge', children: 'On screen' }) : null,
+                                jsx('span', { className: 'glive-dim glive-small', children: [r.kind === 'bot' ? 'bot chat' : r.status, r.recency].filter(Boolean).join(' · ') })
+                              ]
+                            })
+                          ]
+                        }),
+                        r.latest ? jsx('div', { className: 'glive-dim glive-ellipsis', children: r.latest }) : null,
+                        jsxs('div', {
+                          className: 'glive-thread__actions',
+                          children: [
+                            jsx('button', {
+                              className: selected ? 'glive-thread__btn glive-thread__btn--on' : 'glive-thread__btn',
+                              onClick: () => (selected ? getEngine().clearTargetThread() : void getEngine().selectThread(r)),
+                              type: 'button',
+                              children: selected ? 'Targeted ✓' : 'Target'
+                            }),
+                            jsx('button', {
+                              className: expandedId === r.id ? 'glive-thread__btn glive-thread__btn--on' : 'glive-thread__btn',
+                              onClick: () => void toggleProgress(r),
+                              type: 'button',
+                              children: expandedId === r.id ? 'Hide progress' : 'Progress'
+                            }),
+                            canMessage
+                              ? jsx('button', {
+                                  className: steerId === r.id ? 'glive-thread__btn glive-thread__btn--on' : 'glive-thread__btn',
+                                  onClick: () => {
+                                    setSteerId(steerId === r.id ? '' : r.id)
+                                    setSteerText('')
+                                  },
+                                  type: 'button',
+                                  children: r.working ? 'Steer' : 'Message'
+                                })
+                              : null,
+                            r.working && confirmStopId !== r.id
+                              ? jsx('button', {
+                                  className: 'glive-thread__btn glive-thread__btn--danger',
+                                  onClick: () => setConfirmStopId(r.id),
+                                  type: 'button',
+                                  children: 'Stop'
+                                })
+                              : null,
+                            r.working && confirmStopId === r.id
+                              ? jsxs('span', {
+                                  style: { display: 'inline-flex', gap: '0.25rem', alignItems: 'center' },
+                                  children: [
+                                    jsx('button', {
+                                      className: 'glive-thread__btn glive-thread__btn--danger',
+                                      disabled: busyId === r.id,
+                                      onClick: () => void confirmStop(r),
+                                      type: 'button',
+                                      children: 'Confirm stop'
+                                    }),
+                                    jsx('button', {
+                                      className: 'glive-thread__btn',
+                                      onClick: () => setConfirmStopId(''),
+                                      type: 'button',
+                                      children: 'Cancel'
+                                    })
+                                  ]
+                                })
+                              : null,
+                            jsx('button', {
+                              className: 'glive-thread__btn',
+                              onClick: () => open(r),
+                              type: 'button',
+                              children: 'Open'
+                            })
+                          ]
+                        }),
+                        steerId === r.id
+                          ? jsxs('form', {
+                              className: 'glive-thread-form',
+                              onSubmit: e => {
+                                e.preventDefault()
+                                void sendSteer(r)
+                              },
+                              children: [
+                                jsx('input', {
+                                  className: 'glive-input',
+                                  onChange: e => setSteerText(e.target.value),
+                                  placeholder: r.working ? `Steer “${r.title}”…` : `Message “${r.title}”…`,
+                                  value: steerText
+                                }),
+                                jsx('button', {
+                                  className: 'glive-thread__btn glive-thread__btn--on',
+                                  disabled: busyId === r.id || !steerText.trim(),
+                                  type: 'submit',
+                                  children: r.working ? 'Steer' : 'Send'
+                                })
+                              ]
+                            })
+                          : null,
+                        note ? jsx('div', { className: note.error ? 'glive-thread-feedback glive-thread-feedback--error' : 'glive-thread-feedback', children: note.text }) : null,
+                        expandedId === r.id && progress
+                          ? jsxs('div', {
+                              className: 'glive-thread-panel',
+                              children: [
+                                jsxs('div', {
+                                  className: 'glive-thread-panel__head',
+                                  children: [
+                                    jsx('span', { className: 'glive-strong', children: 'Recent progress' }),
+                                    jsxs('div', {
+                                      style: { display: 'flex', gap: '0.25rem' },
+                                      children: [
+                                        live
+                                          ? jsx('button', {
+                                              className: 'glive-thread__btn',
+                                              onClick: () => getEngine().sendText(`Give me a quick progress update on thread “${r.displayLabel || r.title}”.`),
+                                              type: 'button',
+                                              children: 'Brief me in call'
+                                            })
+                                          : null,
+                                        jsx('button', {
+                                          className: 'glive-thread__btn',
+                                          onClick: () => void loadProgress(r),
+                                          type: 'button',
+                                          children: 'Reload'
+                                        })
+                                      ]
+                                    })
+                                  ]
+                                }),
+                                progress.loading ? jsx('div', { className: 'glive-dim', children: 'Reading thread…' }) : null,
+                                progress.error ? jsx('div', { className: 'glive-thread-feedback glive-thread-feedback--error', children: progress.error }) : null,
+                                progress.data && progress.data.latest && !progress.data.messages
+                                  ? jsx('div', { className: 'glive-dim', children: progress.data.latest })
+                                  : null,
+                                progress.data && Array.isArray(progress.data.messages) && progress.data.messages.length
+                                  ? progress.data.messages.slice(-5).map((m, idx) =>
+                                      jsxs(
+                                        'div',
+                                        {
+                                          className: 'glive-thread-panel__msg',
+                                          children: [
+                                            jsx('span', { className: 'glive-thread-panel__who', children: m.role === 'user' ? 'You' : m.role === 'tool' ? 'Tool' : 'Agent' }),
+                                            jsx('span', { children: glClip(m.text, 220) })
+                                          ]
+                                        },
+                                        idx
+                                      )
+                                    )
+                                  : progress.data && !progress.data.latest
+                                    ? jsx('div', { className: 'glive-dim', children: 'No messages yet.' })
+                                    : null
+                              ]
+                            })
+                          : null
+                      ]
+                    })
                   ]
-                }),
-                r.preview ? jsx('div', { className: 'glive-dim glive-ellipsis', children: r.preview }) : null
-              ]
+                },
+                r.id
+              )
             })
-          ]
-        },
-        r.id
-      )
-    )
+          })
+        : null
+    ]
   })
 }
 
@@ -3238,9 +4486,11 @@ function ConsolePage() {
         void refreshModels()
       }
     })
+    void getEngine().refreshThreads({ scope: 'all' }).catch(() => undefined)
   }, [])
 
   const live = active(call)
+  const workingThreads = (call && call.threads ? call.threads.filter(t => t.working).length : 0)
   const settings = (status && status.settings) || {}
   const model = choice.model || (call && call.model) || settings.model || 'gemini-3.8-live'
   const voice = choice.voice || (call && call.voice) || settings.voice || 'Laomedeia'
@@ -3326,6 +4576,7 @@ function ConsolePage() {
               })
             ]
           }),
+          jsx(TargetStrip, { call, onOpenThreads: () => setTab('threads') }),
           live
             ? jsx('form', {
                 className: 'glive-type',
@@ -3356,12 +4607,21 @@ function ConsolePage() {
               ['activity', 'Activity'],
               ['threads', 'Threads']
             ].map(([id, label]) =>
-              jsx('button', { className: tab === id ? 'glive-tab glive-tab--on' : 'glive-tab', onClick: () => setTab(id), type: 'button', children: label }, id)
+              jsxs(
+                'button',
+                {
+                  className: tab === id ? 'glive-tab glive-tab--on' : 'glive-tab',
+                  onClick: () => setTab(id),
+                  type: 'button',
+                  children: [label, id === 'threads' && workingThreads > 0 ? jsx('span', { className: 'glive-tab-badge', children: workingThreads }) : null]
+                },
+                id
+              )
             )
           }),
           tab === 'transcript' ? jsx(Transcript, { call }) : null,
           tab === 'activity' ? jsx(Activity, { call }) : null,
-          jsx('div', { style: { display: tab === 'threads' ? 'contents' : 'none' }, children: jsx(Threads, { visible: tab === 'threads' }) })
+          jsx('div', { style: { display: tab === 'threads' ? 'contents' : 'none' }, children: jsx(Threads, { call, live, visible: tab === 'threads' }) })
         ]
       })
     ]

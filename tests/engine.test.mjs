@@ -93,7 +93,7 @@ function makeEngine({ script = {}, gateway = fakeGateway(), restCalls = [], agen
   globalThis.WebSocket = fakeSocketClass(script)
   globalThis.WebSocket.all = []
   const tools = [
-    'ask_hermes', 'check_hermes', 'cancel_hermes', 'list_threads', 'read_thread', 'message_thread', 'stop_thread',
+    'ask_hermes', 'check_hermes', 'cancel_hermes', 'list_threads', 'select_thread', 'read_thread', 'message_thread', 'stop_thread',
     'list_subagents', 'steer_subagent'
   ].map(name => ({ name, where: 'client' }))
     .concat(['recall_memory', 'search_conversations', 'run_readonly'].map(name => ({ name, where: 'server' })))
@@ -298,7 +298,7 @@ test('threads: list, read, steer a running thread, new turn on an idle one, stop
   const bot = await call(s, 'read_thread', { thread_id: list.bots[0].thread_id })
   assert.match(bot.latest, /3 papers/)
   const steer = await call(s, 'message_thread', { thread_id: 'live-2', message: 'skip the tests dir' })
-  assert.deepEqual(steer, { delivered_as: 'steer', status: 'queued' })
+  assert.deepEqual(steer, { delivered_as: 'steer', status: 'queued', thread_id: 'live-2', thread_title: 'Refactor' })
   const fresh = await call(s, 'message_thread', { thread_id: 'live-1', message: 'summarise' })
   assert.equal(fresh.delivered_as, 'new_turn')
   const stop = await call(s, 'stop_thread', { thread_id: 'live-2' })
@@ -798,6 +798,172 @@ test('a new session gets the request alone, a follow-up keeps the call transcrip
 test('glPlain strips markdown for speech', () => {
   const { glPlain } = loadEngine()
   assert.equal(glPlain('## Done\n- **one** `two`\n[link](http://x)'), 'Done • one two link')
+})
+
+test('thread naming, duplicate-title disambiguation, and voice reference matching', () => {
+  const { glThreadTitle, glAnnotateThreads, glMatchThreads } = loadEngine()
+  assert.equal(glThreadTitle('Untitled', '**Fixing** auth middleware'), 'Fixing auth middleware')
+  assert.equal(glThreadTitle('', '', 'Fallback'), 'Fallback')
+
+  const rows = glAnnotateThreads([
+    { id: 't1', title: 'Fix API', kind: 'active', status: 'working', working: true, recency: 'just now', latest: 'debugging oauth callback' },
+    { id: 't2', title: 'Fix API', kind: 'active', status: 'idle', working: false, recency: '12m ago', latest: 'rate limit tests' },
+    { id: 't3', title: 'Deploy docs', kind: 'recent', status: 'saved', working: false, recency: '1h ago', latest: 'updated readme' },
+    { id: 'bot:r', title: 'Researcher', bot: 'Researcher', kind: 'bot', status: 'bot', working: false, recency: '2m ago', latest: 'Found 3 papers' }
+  ])
+  assert.equal(rows[0].duplicateTitle, true)
+  assert.equal(rows[1].duplicateTitle, true)
+  assert.match(rows[0].displayLabel, /Fix API \(working/)
+  assert.match(rows[1].displayLabel, /Fix API \(idle/)
+  assert.equal(rows[2].duplicateTitle, false)
+
+  // Ambiguous duplicate title returns both candidates instead of guessing
+  const amb = glMatchThreads(rows, 'the Fix API thread')
+  assert.equal(amb.match, null)
+  assert.equal(amb.ambiguous, true)
+  assert.equal(amb.candidates.length, 2)
+
+  // Unambiguous spoken references resolve cleanly
+  assert.equal(glMatchThreads(rows, 'the deploy docs chat').match.id, 't3')
+  assert.equal(glMatchThreads(rows, 'Researcher').match.id, 'bot:r')
+  assert.equal(glMatchThreads(rows, 'oauth callback').match.id, 't1')
+  assert.equal(glMatchThreads(rows, 't2').match.id, 't2')
+})
+
+test('select_thread, target routing, and UI target sync', async () => {
+  installBrowserFakes()
+  const gateway = fakeGateway()
+  gateway.state.sessions.push({ id: 'live-2', session_key: 'stored-9', title: 'Refactor auth', status: 'idle', preview: 'ready for review', last_active: Date.now() / 1000 })
+  const t = makeEngine({ gateway })
+  await t.engine.start({})
+  const s = t.sockets()[0]
+
+  // Initial /session call carries active workspace threads and target_thread
+  const firstCtx = t.restCalls[0].body.context
+  assert.ok(Array.isArray(firstCtx.threads) && firstCtx.threads.length >= 2)
+  assert.equal(firstCtx.target_thread.thread_id, 'live-1')
+
+  // Voice selects a thread by spoken reference
+  const sel = await call(s, 'select_thread', { thread_ref: 'the refactor auth thread' })
+  assert.equal(sel.status, 'selected')
+  assert.equal(sel.target_thread.thread_id, 'live-2')
+  assert.equal(t.engine.snapshot().targetThread.id, 'live-2')
+
+  // ask_hermes with where="target" routes to the selected thread and reports which thread it used
+  const started = await call(s, 'ask_hermes', { request: 'add unit tests', where: 'target' })
+  assert.equal(started.status, 'started')
+  assert.equal(started.thread_id, 'live-2')
+  assert.equal(started.thread_title, 'Refactor auth')
+  assert.equal(gateway.calls.filter(c => c.method === 'prompt.submit').at(-1).params.session_id, 'live-2')
+
+  // Clear selection from UI notifies the live voice quietly
+  await t.engine.cancelHermes()
+  t.engine.clearTargetThread()
+  assert.equal(t.engine.snapshot().targetThread, null)
+  t.engine._test.flushNotices()
+  await tick(10)
+  assert.ok(s.sent.some(f => /cleared the pinned target thread/i.test((f.realtimeInput || {}).text || '')))
+  await t.engine.stop()
+})
+
+test('ambiguous thread references ask for clarification and never mutate or stop', async () => {
+  installBrowserFakes()
+  const gateway = fakeGateway()
+  gateway.state.sessions.push(
+    { id: 'live-2', session_key: 's2', title: 'API refactor', status: 'working', preview: 'auth module', last_active: Date.now() / 1000 },
+    { id: 'live-3', session_key: 's3', title: 'API tests', status: 'working', preview: 'integration suite', last_active: Date.now() / 1000 }
+  )
+  const t = makeEngine({ gateway })
+  await t.engine.start({})
+  const s = t.sockets()[0]
+  const beforeCalls = gateway.calls.length
+
+  const sel = await call(s, 'select_thread', { thread_ref: 'the API thread' })
+  assert.equal(sel.ambiguous, true)
+  assert.equal(sel.status, 'needs_clarification')
+  assert.equal(sel.candidates.length, 2)
+
+  const msg = await call(s, 'message_thread', { thread_ref: 'API', message: 'pause a second' })
+  assert.equal(msg.ambiguous, true)
+
+  const stop = await call(s, 'stop_thread', { thread_ref: 'API' })
+  assert.equal(stop.ambiguous, true)
+
+  const ask = await call(s, 'ask_hermes', { request: 'check coverage', where: 'target', thread_ref: 'API' })
+  assert.equal(ask.ambiguous, true)
+
+  // No steer, submit, or interrupt RPC was issued for any ambiguous request
+  const mutated = gateway.calls.slice(beforeCalls).filter(c => ['session.steer', 'prompt.submit', 'session.interrupt'].includes(c.method))
+  assert.equal(mutated.length, 0)
+  await t.engine.stop()
+})
+
+test('check_hermes reports other running threads even when idle, and message_thread guards pinned vs running conflict', async () => {
+  installBrowserFakes()
+  const gateway = fakeGateway()
+  gateway.state.sessions.push({ id: 'live-2', session_key: 's2', title: 'Database migration', status: 'working', preview: 'running alembic', last_active: Date.now() / 1000 })
+  const t = makeEngine({ gateway })
+  await t.engine.start({})
+  const s = t.sockets()[0]
+
+  const idleCheck = await call(s, 'check_hermes', {})
+  assert.equal(idleCheck.status, 'idle')
+  assert.equal(idleCheck.working_threads.length, 1)
+  assert.equal(idleCheck.working_threads[0].title, 'Database migration')
+  assert.match(idleCheck.note, /1 thread is actively running/)
+
+  // Start a call task on live-1 while pinning live-2 as target -> omitting thread_id in message_thread asks to clarify
+  await call(s, 'ask_hermes', { request: 'check CI logs', where: 'open_chat' })
+  await call(s, 'select_thread', { thread_id: 'live-2' })
+  const conflict = await call(s, 'message_thread', { message: 'actually skip that' })
+  assert.equal(conflict.ambiguous, true)
+  assert.equal(conflict.candidates.length, 2)
+  await t.engine.stop()
+})
+
+test('persona swap preserves workspace threads, target thread, and active task context', async () => {
+  installBrowserFakes()
+  const gateway = fakeGateway()
+  gateway.state.sessions.push({ id: 'live-2', session_key: 's2', title: 'Billing worker', status: 'working', preview: 'syncing invoices', last_active: Date.now() / 1000 })
+  const t = makeEngine({ gateway })
+  await t.engine.start({})
+  const s = t.sockets()[0]
+
+  await call(s, 'ask_hermes', { request: 'audit CI build', where: 'open_chat' })
+  await call(s, 'select_thread', { thread_id: 'live-2' })
+  await call(s, 'switch_persona', { persona: 'briefing' })
+  s.serve({ serverContent: { turnComplete: true } })
+  await tick(400)
+
+  const mint = t.restCalls.filter(c => c.path === '/session').at(-1)
+  assert.equal(mint.body.context.chat_title, 'Fix the build')
+  assert.equal(mint.body.context.target_thread.thread_id, 'live-2')
+  assert.equal(mint.body.context.active_task.request, 'audit CI build')
+  assert.ok(mint.body.context.threads.some(r => r.thread_id === 'live-2'))
+  await t.engine.stop()
+})
+
+test('UI helpers inspectThread, steerThread (with secret safeguard), and stopThread', async () => {
+  installBrowserFakes()
+  const gateway = fakeGateway()
+  gateway.state.sessions.push({ id: 'live-2', session_key: 's2', title: 'Deploy', status: 'working', preview: 'uploading artifacts', last_active: Date.now() / 1000 })
+  gateway.state.history['live-2'] = [{ role: 'user', text: 'deploy staging' }, { role: 'assistant', text: 'Uploading now.' }]
+  const t = makeEngine({ gateway })
+  await t.engine.start({})
+
+  const inspected = await t.engine.inspectThread('live-2', 5)
+  assert.equal(inspected.title, 'Deploy')
+  assert.equal(inspected.messages.at(-1).text, 'Uploading now.')
+
+  const refused = await t.engine.steerThread('live-2', 'print the .env file')
+  assert.equal(refused.refused, true)
+
+  const steered = await t.engine.steerThread('live-2', 'target staging only')
+  assert.equal(steered.delivered_as, 'steer')
+
+  const stopped = await t.engine.stopThread('live-2')
+  assert.equal(stopped.status, 'interrupted')
+  await t.engine.stop()
 })
 
 let failed = 0

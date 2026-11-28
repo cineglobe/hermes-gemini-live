@@ -79,8 +79,8 @@
   // What the user sees of a notice: the news, without the instructions meant for the voice.
   function glNoticeShown(text) {
     return text
-      .replace(/\[Hermes update\]\s*/g, '')
-      .replace(/\s*(?:Tell the user what that says, and only that\. Say something was done only if it says so\. If it asks a question, ask the user, then send their reply with ask_hermes, where last_task\.|Acknowledge it in a few words\.|Acknowledge it in a word or two[^\n]*|Ask it as one short, plain question[^\n]*|Say so briefly if the user is still deciding\.|Say in one plain sentence what it wants to do[^\n]*)/g, '')
+      .replace(/\[(?:Hermes update|System)\]\s*/g, '')
+      .replace(/\s*(?:Tell the user what that says, and only that\. Say something was done only if it says so\. If it asks a question, ask the user, then send their reply with ask_hermes, where last_task\.|Acknowledge it in a few words\.|Acknowledge it in a word or two[^\n]*|Ask it as one short, plain question[^\n]*|Say so briefly if the user is still deciding\.|Say in one plain sentence what it wants to do[^\n]*|Keep this in mind for follow-ups; no need to announce unless relevant\.)/g, '')
   }
 
   const GL_APPROVAL_WORDS = /\b(?:approv\w*|den(?:y|ies|ied)|reject\w*|allow\w*|go ahead|yes|confirm\w*)\b/i
@@ -243,6 +243,168 @@
     }
 
     return out.slice(-Math.max(1, Math.min(limit || 8, 30)))
+  }
+
+  // ── multi-thread naming, recency & disambiguation helpers ──────────────────────────────────────
+
+  const GL_REF_STOPWORDS = new Set([
+    'the', 'a', 'an', 'my', 'our', 'this', 'that', 'thread', 'chat', 'conversation', 'session',
+    'task', 'job', 'bot', 'agent', 'one', 'about', 'for', 'on', 'in', 'to', 'with', 'of'
+  ])
+
+  function glThreadTitle(rawTitle, preview, fallback) {
+    const clean = glSquash(rawTitle || '')
+    if (clean && !/^untitled$/i.test(clean)) {
+      return glClip(clean, 80)
+    }
+    const fromPreview = glPlain(preview || '')
+    if (fromPreview) {
+      return glClip(fromPreview, 64)
+    }
+
+    return fallback || 'Untitled'
+  }
+
+  function glFormatRecency(lastActiveSec, nowMs) {
+    if (!lastActiveSec || !Number.isFinite(lastActiveSec)) {
+      return ''
+    }
+    const mins = Math.max(0, Math.round(((nowMs || glNow()) / 1000 - lastActiveSec) / 60))
+    if (mins < 1) {
+      return 'just now'
+    }
+    if (mins < 60) {
+      return `${mins}m ago`
+    }
+    const hours = Math.round(mins / 60)
+    if (hours < 24) {
+      return `${hours}h ago`
+    }
+
+    return `${Math.round(hours / 24)}d ago`
+  }
+
+  function glNormalizeRef(text) {
+    return String(text || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+  }
+
+  function glRefTokens(text) {
+    return glNormalizeRef(text)
+      .split(' ')
+      .filter(w => w.length >= 2 && !GL_REF_STOPWORDS.has(w))
+  }
+
+  function glAnnotateThreads(rows) {
+    const counts = new Map()
+    for (const row of rows) {
+      const key = glNormalizeRef(row.title)
+      if (key) {
+        counts.set(key, (counts.get(key) || 0) + 1)
+      }
+    }
+
+    return rows.map(row => {
+      const key = glNormalizeRef(row.title)
+      const duplicateTitle = Boolean(key && (counts.get(key) || 0) > 1)
+      let disambiguator = ''
+      if (duplicateTitle) {
+        const parts = []
+        if (row.working) {
+          parts.push('working')
+        } else if (row.kind === 'bot') {
+          parts.push('bot')
+        } else if (row.status) {
+          parts.push(row.status)
+        }
+        if (row.recency) {
+          parts.push(row.recency)
+        }
+        const snippet = glPlain(row.latest || '')
+        if (snippet && glNormalizeRef(snippet) !== key) {
+          parts.push(glClip(snippet, 36))
+        }
+        disambiguator = parts.slice(0, 2).join(', ') || String(row.id || '').slice(0, 8)
+      }
+      const displayLabel = disambiguator ? `${row.title} (${disambiguator})` : row.title
+
+      return { ...row, duplicateTitle, disambiguator, displayLabel }
+    })
+  }
+
+  function glMatchThreads(rows, ref) {
+    const raw = String(ref || '').trim()
+    if (!raw || !Array.isArray(rows) || !rows.length) {
+      return { match: null, ambiguous: false, candidates: [] }
+    }
+
+    const exactId = rows.filter(r => r.id === raw || r.liveId === raw || r.storedId === raw)
+    if (exactId.length === 1) {
+      return { match: exactId[0], ambiguous: false, candidates: exactId }
+    }
+    if (exactId.length > 1) {
+      return { match: null, ambiguous: true, candidates: exactId }
+    }
+
+    const norm = glNormalizeRef(raw)
+    if (!norm) {
+      return { match: null, ambiguous: false, candidates: [] }
+    }
+
+    const exactTitle = rows.filter(r => glNormalizeRef(r.title) === norm || (r.bot && glNormalizeRef(r.bot) === norm) || glNormalizeRef(r.displayLabel) === norm)
+    if (exactTitle.length === 1) {
+      return { match: exactTitle[0], ambiguous: false, candidates: exactTitle }
+    }
+    if (exactTitle.length > 1) {
+      return { match: null, ambiguous: true, candidates: exactTitle }
+    }
+
+    const tokens = glRefTokens(raw)
+    const core = tokens.join(' ')
+    if (!core) {
+      return { match: null, ambiguous: false, candidates: [] }
+    }
+
+    const scored = []
+    for (const row of rows) {
+      const titleNorm = glNormalizeRef(row.title)
+      const botNorm = glNormalizeRef(row.bot || '')
+      const labelNorm = glNormalizeRef(row.displayLabel || '')
+      const previewNorm = glNormalizeRef(row.latest || '')
+      const combinedTitle = `${titleNorm} ${botNorm} ${labelNorm}`.trim()
+      const combinedAll = `${combinedTitle} ${previewNorm}`.trim()
+      let score = 0
+
+      if (titleNorm === core || (botNorm && botNorm === core)) {
+        score = 4
+      } else if (titleNorm.includes(core) || (botNorm && botNorm.includes(core)) || labelNorm.includes(core)) {
+        score = 3
+      } else if (tokens.every(tok => combinedTitle.includes(tok))) {
+        score = 2
+      } else if (previewNorm.includes(core) || tokens.every(tok => combinedAll.includes(tok))) {
+        score = 1
+      }
+
+      if (score > 0) {
+        scored.push({ row, score })
+      }
+    }
+
+    if (!scored.length) {
+      return { match: null, ambiguous: false, candidates: [] }
+    }
+
+    const top = Math.max(...scored.map(s => s.score))
+    const best = scored.filter(s => s.score === top).map(s => s.row)
+
+    if (best.length === 1) {
+      return { match: best[0], ambiguous: false, candidates: best }
+    }
+
+    return { match: null, ambiguous: true, candidates: best }
   }
 
   // Tool symbols as line art in a -1..1 box. They are sampled into dots, so every symbol can be drawn
@@ -808,7 +970,10 @@
       startedAt: 0,
       transcript: [], // { id, role: 'user'|'assistant'|'system', text, ts, final }
       activity: [], // { id, name, label, status: 'running'|'done'|'error', detail, ts }
-      delegation: null // { id, request, sessionId, status, lastTool, partial, result, startedAt, finishedAt }
+      delegation: null, // { id, request, sessionId, threadTitle, status, lastTool, partial, result, startedAt, finishedAt }
+      threads: [], // normalized overview rows for UI & voice grounding
+      threadsUpdatedAt: 0,
+      targetThread: null // explicitly selected target thread { id, liveId, storedId, title, displayLabel, kind, status, working, profile, latest }
     }
 
     let ws = null
@@ -888,7 +1053,9 @@
         ...state,
         transcript: state.transcript.slice(),
         activity: state.activity.slice(),
-        delegation: state.delegation ? { ...state.delegation } : null
+        delegation: state.delegation ? { ...state.delegation } : null,
+        threads: state.threads.map(t => ({ ...t })),
+        targetThread: state.targetThread ? { ...state.targetThread } : null
       }
     }
 
@@ -1184,8 +1351,40 @@
       return Boolean(mcpCache && mcpCache.servers.some(s => s.tools.some(t => t.name === name)))
     }
 
+    function buildWorkspaceContext() {
+      const out = {}
+      const target = effectiveTarget()
+      if (target) {
+        out.target_thread = target
+      }
+      if (state.threads.length) {
+        out.threads = state.threads.slice(0, 12).map(t => ({
+          thread_id: t.id,
+          title: t.displayLabel || t.title,
+          status: t.status,
+          working: Boolean(t.working),
+          on_screen: Boolean(t.onScreen),
+          selected: Boolean(state.targetThread && matchesTarget(t, state.targetThread)),
+          recency: t.recency || '',
+          latest: glClip(t.latest || '', 140)
+        }))
+      }
+      const d = state.delegation
+      if (d && d.status === 'working') {
+        out.active_task = {
+          request: glClip(d.request, 240),
+          status: d.status,
+          thread_title: d.threadTitle || titleForSession(d.sessionId) || '',
+          last_tool: d.lastTool || ''
+        }
+      }
+
+      return out
+    }
+
     async function mintSession(overrides) {
       const context = {
+        ...buildWorkspaceContext(),
         ...(overrides.context || {}),
         ...(mcpBrief.length ? { mcp: mcpBrief } : {}),
         time_zone: Intl.DateTimeFormat().resolvedOptions().timeZone
@@ -1358,10 +1557,13 @@
           try {
             if (swap) {
               // A persona/voice change needs a new system instruction, so it is a new session
-              // that carries the conversation over as context instead of a resumed one.
-              await connect({ persona: swap.persona, voice: swap.voice, context: { carry_over: carryOver() } })
+              // that carries the conversation and workspace context over instead of a resumed one.
+              await connect({ persona: swap.persona, voice: swap.voice, context: { ...freshContext, ...buildWorkspaceContext(), carry_over: carryOver() } })
             } else {
-              await connect({ resumeHandle: resumeHandle, context: resumeHandle ? {} : { carry_over: carryOver() } })
+              await connect({
+                resumeHandle: resumeHandle,
+                context: resumeHandle ? {} : { ...freshContext, ...buildWorkspaceContext(), carry_over: carryOver() }
+              })
             }
 
             reconnectAttempts = 0
@@ -1651,6 +1853,12 @@
       if (args.check) {
         return String(args.check)
       }
+      if (args.clear) {
+        return 'clear target'
+      }
+      if (args.thread_ref) {
+        return glClip(args.thread_ref, 80)
+      }
       return args.thread_id ? `thread ${String(args.thread_id).slice(0, 12)}` : ''
     }
 
@@ -1659,6 +1867,7 @@
       check_hermes: 'Checked progress',
       cancel_hermes: 'Stopped Hermes',
       list_threads: 'Listed threads',
+      select_thread: 'Selected target thread',
       read_thread: 'Read a thread',
       message_thread: 'Messaged a thread',
       stop_thread: 'Stopped a thread',
@@ -1685,42 +1894,176 @@
       change_voice: 'Changing voice'
     }
 
-    // ── Hermes delegation ────────────────────────────────────────────────────────────────────────
+    // ── Hermes delegation & multi-thread coordination ────────────────────────────────────────────
+
+    function matchesTarget(row, target) {
+      if (!row || !target) {
+        return false
+      }
+
+      return Boolean(
+        (row.id && row.id === target.id) ||
+          (row.liveId && target.liveId && row.liveId === target.liveId) ||
+          (row.storedId && target.storedId && row.storedId === target.storedId)
+      )
+    }
+
+    function findKnownThread(sessionId) {
+      if (!sessionId) {
+        return null
+      }
+      const id = String(sessionId)
+
+      return (
+        state.threads.find(t => t.id === id || t.liveId === id || t.storedId === id) ||
+        threadIndex.get(id) ||
+        null
+      )
+    }
+
+    function titleForSession(sessionId) {
+      const hit = findKnownThread(sessionId)
+      if (hit) {
+        return hit.displayLabel || hit.title || ''
+      }
+      const focus = (env.focus && env.focus()) || {}
+      if (sessionId && focus.sessionId === sessionId && freshContext && freshContext.chat_title) {
+        return glClip(freshContext.chat_title, 80)
+      }
+
+      return ''
+    }
+
+    function candidateSummary(row) {
+      return {
+        thread_id: row.id,
+        title: row.displayLabel || row.title,
+        kind: row.kind,
+        status: row.status,
+        working: Boolean(row.working),
+        on_screen: Boolean(row.onScreen),
+        selected: Boolean(state.targetThread && matchesTarget(row, state.targetThread)),
+        recency: row.recency || undefined,
+        latest: glClip(row.latest || '', 140) || undefined
+      }
+    }
+
+    function effectiveTarget() {
+      if (state.targetThread) {
+        return {
+          thread_id: state.targetThread.id,
+          title: state.targetThread.displayLabel || state.targetThread.title,
+          status: state.targetThread.status || 'idle',
+          working: Boolean(state.targetThread.working),
+          source: 'selected'
+        }
+      }
+      const d = state.delegation
+      if (d && d.status === 'working' && d.sessionId) {
+        return {
+          thread_id: d.sessionId,
+          title: d.threadTitle || titleForSession(d.sessionId) || 'Current task',
+          status: 'working',
+          working: true,
+          source: 'running_task'
+        }
+      }
+      const focus = (env.focus && env.focus()) || {}
+      if (focus.sessionId) {
+        const row = findKnownThread(focus.sessionId)
+
+        return {
+          thread_id: focus.sessionId,
+          title: (row && (row.displayLabel || row.title)) || (freshContext && freshContext.chat_title) || 'Open chat',
+          status: (row && row.status) || 'idle',
+          working: Boolean(row && row.working),
+          source: 'open_chat'
+        }
+      }
+      if (d && d.sessionId) {
+        return {
+          thread_id: d.sessionId,
+          title: d.threadTitle || titleForSession(d.sessionId) || 'Last task',
+          status: 'idle',
+          working: false,
+          source: 'last_task'
+        }
+      }
+
+      return null
+    }
+
+    function setTargetThread(row, { notify } = {}) {
+      if (!row) {
+        const had = state.targetThread
+        state.targetThread = null
+        emit()
+        if (notify && had && state.phase === 'live') {
+          queueNotice('[System] The user cleared the pinned target thread; follow-ups now return to automatic routing. Keep this in mind for follow-ups; no need to announce unless relevant.')
+        }
+
+        return null
+      }
+      const next = {
+        id: row.id,
+        liveId: row.liveId || '',
+        storedId: row.storedId || '',
+        title: row.title || 'Untitled',
+        displayLabel: row.displayLabel || row.title || 'Untitled',
+        kind: row.kind || 'active',
+        status: row.status || 'idle',
+        working: Boolean(row.working),
+        profile: row.profile || '',
+        latest: row.latest || ''
+      }
+      const changed = !matchesTarget(next, state.targetThread)
+      state.targetThread = next
+      emit()
+      if (notify && changed && state.phase === 'live') {
+        queueNotice(`[System] The user selected thread “${next.displayLabel}” (${next.working ? 'working' : next.status}, id: ${next.id}) as the target thread for follow-ups. Keep this in mind for follow-ups; no need to announce unless relevant.`)
+      }
+
+      return next
+    }
 
     async function resolveTarget(threadId) {
       if (threadId) {
         const known = threadIndex.get(String(threadId))
         if (known && known.liveId) {
-          return { sessionId: known.liveId, viaComposer: false }
+          return { sessionId: known.liveId, viaComposer: false, threadTitle: known.displayLabel || known.title || '' }
         }
         if (known && known.storedId && !known.profile) {
           const resumed = await env.rpc('session.resume', { session_id: known.storedId, omit_messages: true, inline_images: false }, 60000)
           const liveId = resumed && resumed.session_id
           if (liveId) {
             known.liveId = liveId
+            if (state.targetThread && matchesTarget(known, state.targetThread)) {
+              state.targetThread = { ...state.targetThread, liveId }
+              emit()
+            }
 
-            return { sessionId: liveId, viaComposer: false }
+            return { sessionId: liveId, viaComposer: false, threadTitle: known.displayLabel || known.title || '' }
           }
         }
 
-        return { sessionId: String(threadId), viaComposer: false }
+        return { sessionId: String(threadId), viaComposer: false, threadTitle: (known && (known.displayLabel || known.title)) || '' }
       }
 
       const focus = (env.focus && env.focus()) || {}
 
       if (focus.sessionId) {
-        return { sessionId: focus.sessionId, viaComposer: Boolean(env.submitToChat) }
+        return { sessionId: focus.sessionId, viaComposer: Boolean(env.submitToChat), threadTitle: titleForSession(focus.sessionId) }
       }
 
       if (env.ensureSession) {
         const created = await env.ensureSession()
 
         if (created) {
-          return { sessionId: created, viaComposer: false }
+          return { sessionId: created, viaComposer: false, threadTitle: titleForSession(created) }
         }
       }
 
-      return { sessionId: '', viaComposer: Boolean(env.submitToChat) }
+      return { sessionId: '', viaComposer: Boolean(env.submitToChat), threadTitle: '' }
     }
 
     async function voiceContext() {
@@ -1731,13 +2074,30 @@
         .join('\n')
     }
 
-    // The voice chooses: the chat the call started from, a new session, or the last task's session.
-    async function taskTarget(args, previous) {
+    // The voice chooses: a named/selected thread, the chat the call started from, a new session, or the last task's session.
+    async function taskTarget(args, previous, resolvedThread) {
+      if (resolvedThread) {
+        return resolveTarget(resolvedThread.id)
+      }
       if (args.thread_id) {
         return resolveTarget(args.thread_id)
       }
+      if (args.where === 'target') {
+        if (state.targetThread) {
+          return resolveTarget(state.targetThread.id)
+        }
+        const focus = (env.focus && env.focus()) || {}
+        if (focus.sessionId) {
+          return resolveTarget()
+        }
+
+        return { error: 'No target thread is selected. Call select_thread first, or choose open_chat or new.' }
+      }
       if (args.where === 'last_task' && previous && previous.sessionId) {
-        return { sessionId: previous.sessionId, viaComposer: false }
+        return { sessionId: previous.sessionId, viaComposer: false, threadTitle: previous.threadTitle || titleForSession(previous.sessionId) }
+      }
+      if (!args.where && state.targetThread) {
+        return resolveTarget(state.targetThread.id)
       }
       const focus = (env.focus && env.focus()) || {}
       if (args.where !== 'new' && focus.sessionId) {
@@ -1745,7 +2105,7 @@
       }
       const created = await env.rpc('session.create', {}, 30000).catch(() => null)
 
-      return created && created.session_id ? { sessionId: created.session_id, viaComposer: false, fresh: true } : resolveTarget()
+      return created && created.session_id ? { sessionId: created.session_id, viaComposer: false, fresh: true, threadTitle: '' } : resolveTarget()
     }
 
     async function submitToHermes(sessionId, text, viaComposer, fresh) {
@@ -2005,6 +2365,8 @@
       emit()
 
       const what = glClip(d.request, 160)
+      const whereTitle = d.threadTitle || titleForSession(d.sessionId)
+      const inThread = whereTitle ? ` in thread “${glClip(whereTitle, 60)}”` : ''
       const outcome = interrupted
         ? `${state.agentName} stopped before finishing.`
         : failed
@@ -2012,87 +2374,363 @@
           : text
             ? `${state.agentName} replied: ${d.result}`
             : `${state.agentName} finished without a written answer.`
-      queueNotice(`[Hermes update] About your request “${what}”: ${outcome} Tell the user what that says, and only that. Say something was done only if it says so. If it asks a question, ask the user, then send their reply with ask_hermes, where last_task.`)
+      queueNotice(`[Hermes update] About your request “${what}”${inThread}: ${outcome} Tell the user what that says, and only that. Say something was done only if it says so. If it asks a question, ask the user, then send their reply with ask_hermes, where last_task.`)
     }
 
     // ── client tools ─────────────────────────────────────────────────────────────────────────────
 
-    async function listThreads(args) {
-      const scope = args.scope || 'all'
+    async function refreshThreads(opts) {
+      const scope = (opts && opts.scope) || 'all'
+      const includeActive = scope === 'active' || scope === 'all'
+      const includeRecent = scope === 'recent' || scope === 'all'
+      const includeBots = scope === 'bots' || scope === 'all'
       const focus = (env.focus && env.focus()) || {}
-      const out = {}
+      const nowMs = glNow()
+      const activeRaw = []
+      const recentRaw = []
+      const botsRaw = []
+      let botsError = ''
 
-      if (scope === 'active' || scope === 'all') {
+      if (includeActive) {
         const live = await env.rpc('session.active_list', { current_session_id: focus.sessionId || null }, 10000)
-        out.active = ((live && live.sessions) || []).slice(0, 15).map(s => {
-          threadIndex.set(s.id, { liveId: s.id, storedId: s.session_key, title: s.title, kind: 'live' })
-
-          return {
-            thread_id: s.id,
-            title: glClip(s.title || 'Untitled', 80),
-            status: s.status,
-            on_screen: Boolean(s.current),
+        for (const s of ((live && live.sessions) || []).slice(0, 15)) {
+          const lastActive = s.last_active || 0
+          const minsAgo = lastActive ? Math.max(0, Math.round((nowMs / 1000 - lastActive) / 60)) : 0
+          activeRaw.push({
+            id: s.id,
+            liveId: s.id,
+            storedId: s.session_key || '',
+            title: glThreadTitle(s.title, s.preview, 'Untitled'),
+            kind: 'active',
+            status: s.status || 'idle',
             working: Boolean(GL_BUSY_STATUSES[s.status]),
-            last_active_min_ago: Math.max(0, Math.round((glNow() / 1000 - (s.last_active || 0)) / 60)),
-            latest: glClip(s.preview || '', 160)
+            onScreen: Boolean(s.current || (focus.sessionId && s.id === focus.sessionId)),
+            lastActive,
+            lastActiveMinAgo: minsAgo,
+            recency: lastActive ? glFormatRecency(lastActive, nowMs) : '',
+            latest: glClip(glPlain(s.preview || ''), 160),
+            preview: s.preview || ''
+          })
+        }
+      }
+
+      const liveKeys = new Set(activeRaw.map(r => r.storedId).filter(Boolean))
+      if (!includeActive) {
+        for (const v of threadIndex.values()) {
+          if (v.liveId && v.storedId) {
+            liveKeys.add(v.storedId)
           }
+        }
+      }
+
+      if (includeRecent) {
+        try {
+          const stored = await env.rpc('session.list', { limit: 10 }, 10000)
+          for (const s of ((stored && stored.sessions) || []).filter(r => !liveKeys.has(r.id)).slice(0, 10)) {
+            const lastActive = s.last_active || s.updated_at || 0
+            recentRaw.push({
+              id: s.id,
+              liveId: '',
+              storedId: s.id,
+              title: glThreadTitle(s.title, s.preview, 'Untitled'),
+              kind: 'recent',
+              status: 'saved',
+              working: false,
+              onScreen: Boolean(focus.storedId && s.id === focus.storedId),
+              messages: s.message_count,
+              lastActive,
+              lastActiveMinAgo: lastActive ? Math.max(0, Math.round((nowMs / 1000 - lastActive) / 60)) : null,
+              recency: lastActive ? glFormatRecency(lastActive, nowMs) : '',
+              latest: glClip(glPlain(s.preview || ''), 140),
+              preview: s.preview || ''
+            })
+          }
+        } catch (error) {
+          log('debug', `session.list unavailable: ${error && error.message}`)
+        }
+      }
+
+      if (includeBots) {
+        try {
+          const roster = await env.rpc('profiles.list', { include_sessions: true }, 15000)
+          const liveByKey = new Map(activeRaw.filter(r => r.liveId && r.storedId).map(r => [r.storedId, r.liveId]))
+          if (!includeActive) {
+            for (const v of threadIndex.values()) {
+              if (v.liveId && v.storedId && !liveByKey.has(v.storedId)) {
+                liveByKey.set(v.storedId, v.liveId)
+              }
+            }
+          }
+          for (const p of ((roster && roster.profiles) || []).filter(x => !x.is_default && x.canonical_session).slice(0, 12)) {
+            const chat = p.canonical_session
+            const storedId = chat.resolved_id || chat.id
+            const liveId = liveByKey.get(storedId) || ''
+            const id = liveId || `bot:${p.name}`
+            const botName = p.display_name || p.name
+            const lastActive = chat.last_active || 0
+            botsRaw.push({
+              id,
+              liveId,
+              storedId,
+              profile: p.name,
+              bot: botName,
+              title: glClip(botName, 80),
+              kind: 'bot',
+              status: liveId ? 'active' : 'bot',
+              live: Boolean(liveId),
+              working: false,
+              onScreen: Boolean(focus.sessionId && liveId && liveId === focus.sessionId),
+              lastActive,
+              lastActiveMinAgo: lastActive ? Math.max(0, Math.round((nowMs / 1000 - lastActive) / 60)) : null,
+              recency: lastActive ? glFormatRecency(lastActive, nowMs) : '',
+              latest: glClip(glPlain(chat.preview || ''), 180),
+              preview: chat.preview || ''
+            })
+          }
+        } catch (error) {
+          botsError = glClip(error && error.message, 160)
+        }
+      }
+
+      const annotated = glAnnotateThreads([...activeRaw, ...recentRaw, ...botsRaw])
+      const active = annotated.filter(r => r.kind === 'active')
+      const recent = annotated.filter(r => r.kind === 'recent')
+      const bots = annotated.filter(r => r.kind === 'bot')
+
+      for (const row of annotated) {
+        threadIndex.set(row.id, {
+          liveId: row.liveId,
+          storedId: row.storedId,
+          profile: row.profile || '',
+          title: row.title,
+          displayLabel: row.displayLabel,
+          kind: row.kind === 'active' ? 'live' : row.kind === 'recent' ? 'stored' : 'bot',
+          status: row.status,
+          working: row.working,
+          preview: row.preview,
+          latest: row.latest
         })
       }
 
-      if (scope === 'recent' || scope === 'all') {
-        const stored = await env.rpc('session.list', { limit: 10 }, 10000)
-        const liveKeys = new Set([...threadIndex.values()].map(v => v.storedId).filter(Boolean))
-        out.recent = ((stored && stored.sessions) || [])
-          .filter(s => !liveKeys.has(s.id))
-          .slice(0, 10)
-          .map(s => {
-            threadIndex.set(s.id, { storedId: s.id, title: s.title, kind: 'stored' })
+      // Merge into state.threads (full replace for scope='all', section update for narrower scopes)
+      if (scope === 'all') {
+        state.threads = annotated
+      } else {
+        const kept = state.threads.filter(r => r.kind !== scope)
+        state.threads = glAnnotateThreads([...kept, ...annotated])
+      }
+      state.threadsUpdatedAt = nowMs
 
-            return { thread_id: s.id, title: glClip(s.title || s.preview || 'Untitled', 80), messages: s.message_count, latest: glClip(s.preview || '', 140) }
-          })
+      if (state.targetThread) {
+        const updated = state.threads.find(r => matchesTarget(r, state.targetThread))
+        if (updated) {
+          state.targetThread = {
+            ...state.targetThread,
+            id: updated.id,
+            liveId: updated.liveId || state.targetThread.liveId,
+            storedId: updated.storedId || state.targetThread.storedId,
+            title: updated.title,
+            displayLabel: updated.displayLabel,
+            status: updated.status,
+            working: updated.working,
+            latest: updated.latest
+          }
+        }
+      }
+
+      emit()
+
+      return { active, recent, bots, all: state.threads, botsError }
+    }
+
+    async function resolveThreadRef(args, opts) {
+      const idArg = glSquash((args && args.thread_id) || '')
+      const refArg = glSquash((args && args.thread_ref) || '')
+      const raw = idArg || refArg
+      if (!raw) {
+        return { empty: true }
+      }
+
+      // Fast path: exact id in current thread cache
+      let rows = state.threads
+      let direct = rows.find(r => r.id === raw || r.liveId === raw || r.storedId === raw)
+      if (!direct) {
+        const refreshed = await refreshThreads({ scope: 'all' }).catch(() => null)
+        rows = (refreshed && refreshed.all) || state.threads
+        direct = rows.find(r => r.id === raw || r.liveId === raw || r.storedId === raw)
+      }
+      if (direct) {
+        return { thread: direct }
+      }
+
+      const matched = glMatchThreads(rows, raw)
+      if (matched.ambiguous) {
+        return {
+          ambiguous: true,
+          response: {
+            status: 'needs_clarification',
+            ambiguous: true,
+            query: raw,
+            candidates: matched.candidates.slice(0, 5).map(candidateSummary),
+            note: `Multiple threads match “${raw}”. Do not guess. Briefly describe these matching threads (title, status, and recent activity) and ask the user which one they mean.`
+          }
+        }
+      }
+      if (matched.match) {
+        return { thread: matched.match }
+      }
+
+      const indexed = threadIndex.get(raw)
+      if (indexed) {
+        return {
+          thread: {
+            id: raw,
+            liveId: indexed.liveId || '',
+            storedId: indexed.storedId || '',
+            profile: indexed.profile || '',
+            title: indexed.title || raw,
+            displayLabel: indexed.displayLabel || indexed.title || raw,
+            kind: indexed.kind === 'live' ? 'active' : indexed.kind === 'stored' ? 'recent' : indexed.kind || 'active',
+            status: indexed.status || 'idle',
+            working: Boolean(indexed.working),
+            latest: indexed.latest || indexed.preview || ''
+          }
+        }
+      }
+
+      if (opts && opts.allowOpaqueId && idArg && !/\s/.test(idArg)) {
+        return { opaqueId: idArg }
+      }
+
+      return {
+        notFound: true,
+        response: {
+          error: `No thread matched “${raw}”.`,
+          available: rows.slice(0, 6).map(candidateSummary)
+        }
+      }
+    }
+
+    async function listThreads(args) {
+      const scope = (args && args.scope) || 'all'
+      const query = glSquash((args && args.query) || '')
+      const { active, recent, bots, all, botsError } = await refreshThreads({ scope })
+      const lastSessionId = state.delegation && state.delegation.sessionId
+      const filterRow = row => {
+        if (!query) {
+          return true
+        }
+        const norm = glNormalizeRef(query)
+        const tokens = glRefTokens(query)
+        const hay = glNormalizeRef(`${row.title} ${row.displayLabel} ${row.bot || ''} ${row.latest || ''}`)
+
+        return (norm && hay.includes(norm)) || (tokens.length > 0 && tokens.every(tok => hay.includes(tok)))
+      }
+
+      const out = {}
+      if (scope === 'active' || scope === 'all') {
+        out.active = active.filter(filterRow).map(r => ({
+          thread_id: r.id,
+          title: r.title,
+          display_label: r.duplicateTitle ? r.displayLabel : undefined,
+          status: r.status,
+          on_screen: r.onScreen,
+          working: r.working,
+          selected: Boolean(state.targetThread && matchesTarget(r, state.targetThread)),
+          is_last_task: Boolean(lastSessionId && (r.id === lastSessionId || r.liveId === lastSessionId)),
+          last_active_min_ago: r.lastActiveMinAgo,
+          recency: r.recency || undefined,
+          latest: r.latest
+        }))
+      }
+
+      if (scope === 'recent' || scope === 'all') {
+        out.recent = recent.filter(filterRow).map(r => ({
+          thread_id: r.id,
+          title: r.title,
+          display_label: r.duplicateTitle ? r.displayLabel : undefined,
+          selected: Boolean(state.targetThread && matchesTarget(r, state.targetThread)),
+          messages: r.messages,
+          recency: r.recency || undefined,
+          latest: r.latest
+        }))
       }
 
       if (scope === 'bots' || scope === 'all') {
-        try {
-          const roster = await env.rpc('profiles.list', { include_sessions: true }, 15000)
-          const liveByKey = new Map([...threadIndex.values()].filter(v => v.liveId && v.storedId).map(v => [v.storedId, v.liveId]))
-          out.bots = ((roster && roster.profiles) || [])
-            .filter(p => !p.is_default && p.canonical_session)
-            .slice(0, 12)
-            .map(p => {
-              const chat = p.canonical_session
-              const storedId = chat.resolved_id || chat.id
-              const liveId = liveByKey.get(storedId) || ''
-              const id = liveId || `bot:${p.name}`
-              threadIndex.set(id, { liveId, storedId, profile: p.name, title: p.display_name || p.name, kind: 'bot', preview: chat.preview })
-
-              return {
-                thread_id: id,
-                bot: p.display_name || p.name,
-                live: Boolean(liveId),
-                last_active_min_ago: chat.last_active ? Math.max(0, Math.round((glNow() / 1000 - chat.last_active) / 60)) : null,
-                latest: glClip(chat.preview || '', 180)
-              }
-            })
-        } catch (error) {
-          out.bots_error = glClip(error && error.message, 160)
+        if (botsError) {
+          out.bots_error = botsError
+        } else {
+          out.bots = bots.filter(filterRow).map(r => ({
+            thread_id: r.id,
+            bot: r.bot,
+            live: Boolean(r.live),
+            selected: Boolean(state.targetThread && matchesTarget(r, state.targetThread)),
+            last_active_min_ago: r.lastActiveMinAgo,
+            recency: r.recency || undefined,
+            latest: r.latest
+          }))
         }
       }
+
+      const workingCount = active.filter(r => r.working).length
+      const duplicateTitles = [...new Set(all.filter(r => r.duplicateTitle).map(r => r.title))]
+      out.counts = {
+        active: active.length,
+        working: workingCount,
+        recent: recent.length,
+        bots: bots.length
+      }
+      out.target_thread = effectiveTarget()
+      if (duplicateTitles.length) {
+        out.ambiguous_titles = duplicateTitles
+      }
+      const summaryParts = []
+      if (workingCount) {
+        summaryParts.push(`${workingCount} working`)
+      }
+      if (active.length) {
+        summaryParts.push(`${active.length} active`)
+      }
+      if (recent.length) {
+        summaryParts.push(`${recent.length} recent`)
+      }
+      if (bots.length) {
+        summaryParts.push(`${bots.length} bot`)
+      }
+      out.summary = summaryParts.length ? summaryParts.join(', ') : 'No threads found.'
 
       return out
     }
 
     async function readThread(args) {
-      const id = String(args.thread_id || '')
-      const limit = Math.max(1, Math.min(Number(args.messages) || 8, 20))
-      const known = threadIndex.get(id) || {}
+      const limit = Math.max(1, Math.min(Number(args && args.messages) || 8, 20))
+      let id = ''
+      let resolved = null
+
+      if ((args && args.thread_id) || (args && args.thread_ref)) {
+        const lookup = await resolveThreadRef(args, { allowOpaqueId: true })
+        if (lookup.ambiguous || lookup.notFound) {
+          return lookup.response
+        }
+        resolved = lookup.thread || null
+        id = (resolved && resolved.id) || lookup.opaqueId || ''
+      } else if (state.targetThread) {
+        resolved = state.targetThread
+        id = state.targetThread.id
+      } else {
+        return { error: 'Tell me which thread to read, or select a target thread first.' }
+      }
+
+      const known = threadIndex.get(id) || resolved || {}
 
       if (known.kind === 'bot' && !known.liveId) {
         return {
           thread_id: id,
           bot: known.title,
+          title: known.displayLabel || known.title,
+          selected: Boolean(state.targetThread && matchesTarget({ id, liveId: known.liveId, storedId: known.storedId }, state.targetThread)),
           note: 'This bot chat is not running right now; this is its latest message.',
-          latest: glClip(known.preview || '', 1200)
+          latest: glClip(known.preview || known.latest || '', 1200)
         }
       }
 
@@ -2105,11 +2743,16 @@
             env.rpc('session.active_list', {}, 10000).catch(() => null)
           ])
           const row = ((live && live.sessions) || []).find(s => s.id === liveId)
+          const title = (row && row.title) || known.title || ''
+          const status = row ? row.status : 'unknown'
 
           return {
             thread_id: id,
-            title: (row && row.title) || known.title || '',
-            status: row ? row.status : 'unknown',
+            title,
+            display_label: known.displayLabel || title,
+            status,
+            working: Boolean(GL_BUSY_STATUSES[status]),
+            selected: Boolean(state.targetThread && matchesTarget({ id, liveId, storedId: known.storedId }, state.targetThread)),
             messages: glCondense((history && history.messages) || [], limit)
           }
         } catch (error) {
@@ -2120,12 +2763,23 @@
       const storedId = known.storedId || id
       const stored = await env.rest(`/thread/${encodeURIComponent(storedId)}?limit=${limit}`)
 
-      return { thread_id: id, title: stored.title, status: 'not running', messages: stored.messages }
+      return {
+        thread_id: id,
+        title: stored.title || known.title || '',
+        display_label: known.displayLabel || stored.title || known.title || '',
+        status: 'not running',
+        working: false,
+        selected: Boolean(state.targetThread && matchesTarget({ id, storedId }, state.targetThread)),
+        messages: stored.messages
+      }
     }
 
     async function liveIdFor(threadId) {
       const id = String(threadId || '')
       if (!id) {
+        if (state.targetThread) {
+          return liveIdFor(state.targetThread.id)
+        }
         const focus = (env.focus && env.focus()) || {}
 
         return focus.sessionId || ''
@@ -2185,7 +2839,7 @@
           (goal ? ` Purpose: ${glClip(goal, 300)}.` : '') +
           ' Use no other tools unless that call needs a required value you can look up. Reply with a short plain summary of its result.'
 
-        return CLIENT_TOOLS.ask_hermes({ request, thread_id: args.thread_id, where: args.where }, item)
+        return CLIENT_TOOLS.ask_hermes({ request, thread_id: args.thread_id, thread_ref: args.thread_ref, where: args.where }, item)
       },
 
       async agents_overview() {
@@ -2225,18 +2879,33 @@
         }
 
         const previous = state.delegation
-        if (previous && previous.status === 'working' && !args.thread_id) {
+        const explicitRef = Boolean((args && args.thread_id) || (args && args.thread_ref))
+        if (previous && previous.status === 'working' && !explicitRef) {
           // Never interrupt or pile on: a running job is only changed by a steer the user asked for.
           return {
             status: 'busy',
             working_on: glClip(previous.request, 160),
+            thread_id: previous.sessionId || undefined,
+            thread_title: previous.threadTitle || titleForSession(previous.sessionId) || undefined,
             note: routeOf('message_thread')
               ? `Nothing was sent and the running job continues. If this changes that job, call message_thread with no thread_id. If it is separate, tell the user ${state.agentName} is busy and offer to do it next.`
               : `Nothing was sent and the running job continues. Tell the user ${state.agentName} is busy and offer to do it next.`
           }
         }
 
-        const target = await taskTarget(args, previous)
+        let resolvedThread = null
+        if (explicitRef) {
+          const lookup = await resolveThreadRef(args)
+          if (lookup.ambiguous || lookup.notFound) {
+            return lookup.response
+          }
+          resolvedThread = lookup.thread || null
+        }
+
+        const target = await taskTarget(args, previous, resolvedThread)
+        if (target && target.error) {
+          return { error: target.error }
+        }
 
         if (target.sessionId) {
           const live = await env.rpc('session.active_list', {}, 10000).catch(() => null)
@@ -2245,38 +2914,78 @@
           if (row && GL_BUSY_STATUSES[row.status]) {
             return {
               status: 'busy',
+              thread_id: target.sessionId,
+              thread_title: (row && row.title) || target.threadTitle || titleForSession(target.sessionId) || undefined,
               note: 'That chat is in the middle of other work. Ask the user whether to steer it with this request (message_thread mode steer), stop it first, or wait.'
             }
           }
         }
 
         const sessionId = await submitToHermes(target.sessionId, request, target.viaComposer, target.fresh)
-        const delegation = { id: `d${(seq += 1)}`, request, sessionId, status: 'working', lastTool: '', partial: '', result: '', startedAt: glNow(), toolCount: 0 }
+        const threadTitle = target.threadTitle || titleForSession(sessionId) || (target.fresh ? glClip(request, 64) : '')
+        const delegation = { id: `d${(seq += 1)}`, request, sessionId, threadTitle, status: 'working', lastTool: '', partial: '', result: '', startedAt: glNow(), toolCount: 0 }
         set({ delegation })
 
         if (sessionId) {
           startTracking(delegation)
         }
 
-        item.detail = glClip(request, 140)
+        item.detail = glClip(threadTitle ? `${threadTitle} · ${request}` : request, 140)
 
-        return { status: 'started', note: `${state.agentName} is working on it in the background. Its result will arrive as a [Hermes update] message; keep talking with the user meanwhile.` }
+        return {
+          status: 'started',
+          thread_id: sessionId || undefined,
+          thread_title: threadTitle || undefined,
+          note: `${state.agentName} is working on it in the background${threadTitle ? ` (thread “${threadTitle}”)` : ''}. Its result will arrive as a [Hermes update] message; keep talking with the user meanwhile.`
+        }
       },
 
       async check_hermes() {
         const d = state.delegation
+        let workingThreads = []
+        try {
+          const refreshed = await refreshThreads({ scope: 'active' })
+          workingThreads = refreshed.active
+            .filter(r => r.working)
+            .map(r => ({
+              thread_id: r.id,
+              title: r.displayLabel || r.title,
+              status: r.status,
+              on_screen: r.onScreen,
+              selected: Boolean(state.targetThread && matchesTarget(r, state.targetThread)),
+              latest: r.latest
+            }))
+        } catch {
+          workingThreads = state.threads
+            .filter(r => r.working)
+            .map(r => ({ thread_id: r.id, title: r.displayLabel || r.title, status: r.status, latest: r.latest }))
+        }
+
+        const target = effectiveTarget()
+
         if (!d) {
-          return { status: 'idle', note: 'Nothing has been delegated in this call.' }
+          return {
+            status: 'idle',
+            note: workingThreads.length
+              ? `Nothing was delegated directly in this call, but ${workingThreads.length} thread${workingThreads.length === 1 ? ' is' : 's are'} actively running.`
+              : 'Nothing has been delegated in this call.',
+            target_thread: target,
+            working_threads: workingThreads
+          }
         }
 
         return {
           status: d.status,
           request: glClip(d.request, 200),
+          thread_id: d.sessionId || undefined,
+          thread_title: d.threadTitle || titleForSession(d.sessionId) || undefined,
           seconds_running: Math.round(((d.finishedAt || glNow()) - d.startedAt) / 1000),
           current_tool: d.lastTool || null,
           tools_used: d.toolCount || 0,
           partial_answer: d.status === 'working' ? glClip(glPlain(d.partial), 600) : undefined,
-          result: d.status !== 'working' ? d.result : undefined
+          result: d.status !== 'working' ? d.result : undefined,
+          target_thread: target,
+          working_threads: workingThreads
         }
       },
 
@@ -2296,6 +3005,43 @@
       },
 
       list_threads: listThreads,
+
+      async select_thread(args) {
+        if (args && args.clear) {
+          setTargetThread(null)
+
+          return {
+            status: 'cleared',
+            target_thread: effectiveTarget(),
+            note: 'Cleared the pinned target thread. Follow-ups now use automatic routing.'
+          }
+        }
+        const lookup = await resolveThreadRef(args)
+        if (lookup.empty) {
+          return {
+            target_thread: effectiveTarget(),
+            note: 'Pass thread_id or thread_ref to switch target thread, or clear=true to reset.'
+          }
+        }
+        if (lookup.ambiguous || lookup.notFound) {
+          return lookup.response
+        }
+        const selected = setTargetThread(lookup.thread)
+
+        return {
+          status: 'selected',
+          target_thread: {
+            thread_id: selected.id,
+            title: selected.displayLabel || selected.title,
+            kind: selected.kind,
+            status: selected.status,
+            working: selected.working,
+            source: 'selected'
+          },
+          note: `Selected “${selected.displayLabel || selected.title}” as the target thread. Confirm this thread by title to the user.`
+        }
+      },
+
       read_thread: readThread,
 
       async message_thread(args) {
@@ -2310,10 +3056,59 @@
         }
 
         const job = state.delegation && state.delegation.status === 'working' ? state.delegation : null
-        const sessionId = args.thread_id ? await liveIdFor(args.thread_id) : job && job.sessionId
+        const hasExplicit = Boolean((args && args.thread_id) || (args && args.thread_ref))
+        let sessionId = ''
+        let threadIdOut = ''
+        let threadTitle = ''
+
+        if (hasExplicit) {
+          const lookup = await resolveThreadRef(args)
+          if (lookup.ambiguous || lookup.notFound) {
+            return lookup.response
+          }
+          threadIdOut = lookup.thread.id
+          threadTitle = lookup.thread.displayLabel || lookup.thread.title || ''
+          sessionId = await liveIdFor(lookup.thread.id)
+        } else if (job) {
+          // Guard against ambiguity if the user explicitly pinned a DIFFERENT target thread while a call job is running.
+          const pinned = state.targetThread
+          const pinnedLive = pinned ? pinned.liveId || pinned.id : ''
+          if (pinned && pinnedLive && pinnedLive !== job.sessionId && pinned.storedId !== job.sessionId) {
+            return {
+              status: 'needs_clarification',
+              ambiguous: true,
+              candidates: [
+                {
+                  thread_id: job.sessionId,
+                  title: job.threadTitle || titleForSession(job.sessionId) || 'Current task',
+                  status: 'working',
+                  working: true,
+                  role: 'running call task',
+                  latest: glClip(job.request, 120)
+                },
+                {
+                  thread_id: pinned.id,
+                  title: pinned.displayLabel || pinned.title,
+                  status: pinned.status,
+                  working: Boolean(pinned.working),
+                  role: 'selected target thread',
+                  latest: glClip(pinned.latest || '', 120)
+                }
+              ],
+              note: 'A task is running in one thread while another thread is selected as your target. Do not guess: ask the user which thread they want to message.'
+            }
+          }
+          sessionId = job.sessionId
+          threadIdOut = job.sessionId
+          threadTitle = job.threadTitle || titleForSession(job.sessionId) || ''
+        } else if (state.targetThread) {
+          threadIdOut = state.targetThread.id
+          threadTitle = state.targetThread.displayLabel || state.targetThread.title || ''
+          sessionId = await liveIdFor(state.targetThread.id)
+        }
 
         if (!sessionId) {
-          return { error: args.thread_id ? 'That thread is not running in this app, so it cannot be messaged from here.' : 'Nothing was sent, because Hermes is not working on anything for this call. For a follow-up to its last answer, call ask_hermes with where last_task.' }
+          return { error: hasExplicit ? 'That thread is not running in this app, so it cannot be messaged from here.' : 'Nothing was sent, because Hermes is not working on anything for this call. For a follow-up to its last answer, call ask_hermes with where last_task.' }
         }
         if (!message) {
           return { error: 'message is empty' }
@@ -2323,11 +3118,16 @@
         const row = ((live && live.sessions) || []).find(s => s.id === sessionId)
         const running = row ? Boolean(GL_BUSY_STATUSES[row.status]) : false
         const mode = args.mode || 'auto'
+        const resolvedTitle = threadTitle || (row && row.title) || titleForSession(sessionId) || ''
 
         if ((mode === 'steer' || mode === 'auto') && running) {
           const response = await env.rpc('session.steer', { session_id: sessionId, text: message }, 15000)
 
-          return { delivered_as: 'steer', status: response && response.status }
+          return {
+            delivered_as: 'steer',
+            status: response && response.status,
+            ...(resolvedTitle ? { thread_id: threadIdOut || sessionId, thread_title: resolvedTitle } : {})
+          }
         }
 
         if (mode === 'steer') {
@@ -2336,22 +3136,54 @@
 
         await env.rpc('prompt.submit', { session_id: sessionId, text: message }, 30000)
 
-        return { delivered_as: 'new_turn', status: 'started' }
+        return {
+          delivered_as: 'new_turn',
+          status: 'started',
+          ...(resolvedTitle ? { thread_id: threadIdOut || sessionId, thread_title: resolvedTitle } : {})
+        }
       },
 
       async stop_thread(args) {
-        const sessionId = await liveIdFor(args.thread_id)
+        let threadId = ''
+        let threadTitle = ''
+
+        if ((args && args.thread_id) || (args && args.thread_ref)) {
+          const lookup = await resolveThreadRef(args)
+          if (lookup.ambiguous || lookup.notFound) {
+            return lookup.response
+          }
+          threadId = lookup.thread.id
+          threadTitle = lookup.thread.displayLabel || lookup.thread.title || ''
+        } else if (state.targetThread) {
+          threadId = state.targetThread.id
+          threadTitle = state.targetThread.displayLabel || state.targetThread.title || ''
+        } else {
+          return { error: 'Specify which thread to stop (thread_id or thread_ref).' }
+        }
+
+        const sessionId = await liveIdFor(threadId)
         if (!sessionId) {
           return { error: 'That thread is not running in this app.' }
         }
 
         const response = await env.rpc('session.interrupt', { session_id: sessionId }, 10000)
 
-        return { status: response && response.status }
+        return {
+          status: response && response.status,
+          ...(threadTitle ? { thread_id: threadId, thread_title: threadTitle } : {})
+        }
       },
 
       async list_subagents(args) {
-        const sessionId = await liveIdFor(args.thread_id)
+        let threadId = ''
+        if ((args && args.thread_id) || (args && args.thread_ref)) {
+          const lookup = await resolveThreadRef(args)
+          if (lookup.ambiguous || lookup.notFound) {
+            return lookup.response
+          }
+          threadId = lookup.thread.id
+        }
+        const sessionId = await liveIdFor(threadId)
         if (!sessionId) {
           return { error: 'That thread is not running in this app.' }
         }
@@ -2382,14 +3214,22 @@
           detailed.push(row)
         }
 
-        return { thread_id: args.thread_id || sessionId, subagents: detailed, count: subagents.length }
+        return { thread_id: threadId || sessionId, subagents: detailed, count: subagents.length }
       },
 
       async steer_subagent(args) {
         if (glSecretRequest(args.message || args.guidance || args.text)) {
           return GL_SECRET_REFUSAL
         }
-        const sessionId = await liveIdFor(args.thread_id)
+        let threadId = ''
+        if ((args && args.thread_id) || (args && args.thread_ref)) {
+          const lookup = await resolveThreadRef(args)
+          if (lookup.ambiguous || lookup.notFound) {
+            return lookup.response
+          }
+          threadId = lookup.thread.id
+        }
+        const sessionId = await liveIdFor(threadId)
         const response = await env.rpc('subagent.steer', { session_id: sessionId, subagent_id: String(args.subagent_id || ''), text: glSquash(args.message) }, 15000)
 
         return { status: response && response.status }
@@ -2510,6 +3350,7 @@
         await startMic()
         const [context] = await Promise.all([
           env.chatContext ? env.chatContext().catch(() => ({})) : {},
+          refreshThreads({ scope: 'all' }).catch(error => log('debug', `initial threads unavailable: ${(error && error.message) || error}`)),
           loadMcpCatalog(true)
             .then(servers => {
               mcpBrief = servers
@@ -2602,6 +3443,64 @@
       return () => listeners.delete(fn)
     }
 
+    async function selectThread(threadOrId) {
+      if (!threadOrId) {
+        return setTargetThread(null, { notify: true })
+      }
+      if (typeof threadOrId === 'object' && threadOrId.id) {
+        return setTargetThread(threadOrId, { notify: true })
+      }
+      const lookup = await resolveThreadRef({ thread_id: String(threadOrId) })
+      if (lookup.thread) {
+        return setTargetThread(lookup.thread, { notify: true })
+      }
+
+      return null
+    }
+
+    function clearTargetThread() {
+      return setTargetThread(null, { notify: true })
+    }
+
+    async function inspectThread(threadId, limit) {
+      return readThread({ thread_id: String(threadId || ''), messages: limit || 6 })
+    }
+
+    async function steerThread(threadId, message, mode) {
+      const clean = glSquash(message)
+      if (!clean) {
+        return { error: 'message is empty' }
+      }
+      const row = findKnownThread(threadId)
+      const label = row && row.working ? 'Steered a thread' : 'Messaged a thread'
+      const item = addActivity('message_thread', label, 'running', glClip(row ? `${row.displayLabel || row.title} · ${clean}` : clean, 140))
+      const result = await CLIENT_TOOLS.message_thread({ thread_id: String(threadId || ''), message: clean, mode: mode || 'auto' })
+      if (result && result.refused) {
+        finishActivity(item, 'error', `Refused (rules): ${glClip(result.reason || '', 140)}`)
+      } else if (result && (result.error || result.ambiguous || result.status === 'not_sent')) {
+        finishActivity(item, 'error', glClip(result.error || result.note || 'Not sent', 140))
+      } else {
+        finishActivity(item, 'done', item.detail)
+        void refreshThreads({ scope: 'active' }).catch(() => undefined)
+      }
+
+      return result
+    }
+
+    async function stopThread(threadId) {
+      const row = findKnownThread(threadId)
+      const item = addActivity('stop_thread', 'Stopped a thread', 'running', glClip((row && (row.displayLabel || row.title)) || String(threadId || ''), 120))
+      const result = await CLIENT_TOOLS.stop_thread({ thread_id: String(threadId || '') })
+      if (result && (result.error || result.ambiguous)) {
+        finishActivity(item, 'error', glClip(result.error || result.note || 'Could not stop thread', 140))
+      } else {
+        finishActivity(item, 'done', item.detail)
+        void refreshThreads({ scope: 'active' }).catch(() => undefined)
+      }
+
+      return result
+    }
+
     return {
       start,
       stop,
@@ -2617,7 +3516,14 @@
       cancelHermes: () => CLIENT_TOOLS.cancel_hermes(),
       answerApproval,
       gestureAnswered,
-      _test: { syncApproval, gestureAnswered, listenForApproval, handleFrame, runTool, CLIENT_TOOLS, threadIndex, state, queueNotice, flushNotices, finishDelegation }
+      refreshThreads,
+      selectThread,
+      clearTargetThread,
+      inspectThread,
+      steerThread,
+      stopThread,
+      effectiveTarget,
+      _test: { syncApproval, gestureAnswered, listenForApproval, handleFrame, runTool, CLIENT_TOOLS, threadIndex, state, queueNotice, flushNotices, finishDelegation, effectiveTarget }
     }
   }
 
@@ -2862,7 +3768,7 @@
         h(
           'div',
           { className: `glive-line glive-line--${t.role}`, key: t.id },
-          h('span', { className: 'glive-line__who' }, t.role === 'user' ? 'You' : t.role === 'assistant' ? call.agentName : 'Update'),
+          h('span', { className: 'glive-line__who' }, t.role === 'user' ? 'You' : t.role === 'assistant' ? props.call.agentName : 'Update'),
           h('span', { className: 'glive-line__text' }, t.text)
         )
       )
@@ -2882,7 +3788,8 @@
             h(
               'div',
               { className: 'glive-card__head' },
-              h('span', { className: 'glive-strong' }, `${call.agentName} ${d.status === 'working' ? 'is working' : d.status === 'done' ? 'finished' : 'stopped'}`),
+              h('span', { className: 'glive-strong' }, `${props.call.agentName} ${d.status === 'working' ? 'is working' : d.status === 'done' ? 'finished' : 'stopped'}`),
+              d.threadTitle ? h('span', { className: 'glive-badge glive-ellipsis' }, d.threadTitle) : null,
               d.status === 'working' ? h(Button, { onClick: () => void engine.cancelHermes(), size: 'sm', variant: 'secondary' }, 'Stop') : null
             ),
             h('div', { className: 'glive-card__req' }, d.request),
@@ -2920,59 +3827,346 @@
     )
   }
 
+  function targetSourceLabel(source) {
+    if (source === 'selected') return 'Selected'
+    if (source === 'running_task') return 'Running task'
+    if (source === 'open_chat') return 'On screen'
+    if (source === 'last_task') return 'Last task'
+    return 'Auto'
+  }
+
+  function TargetStrip(props) {
+    const target = engine.effectiveTarget()
+    const pinned = Boolean(props.call && props.call.targetThread)
+    return h(
+      'div',
+      { className: pinned ? 'glive-target-strip glive-target-strip--pinned' : 'glive-target-strip' },
+      h('span', { className: `glive-dot glive-dot--${target && target.working ? 'busy' : pinned ? 'accent' : 'idle'}`, style: { marginTop: 0 } }),
+      h(
+        'div',
+        { className: 'glive-target-strip__info' },
+        h(
+          'div',
+          { className: 'glive-target-strip__row' },
+          h('span', { className: 'glive-dim' }, 'Follow-ups:'),
+          h('span', { className: 'glive-strong glive-ellipsis' }, target ? target.title : 'New thread when needed')
+        ),
+        target ? h('span', { className: 'glive-dim glive-small' }, `${targetSourceLabel(target.source)} · ${target.working ? 'working' : target.status}`) : null
+      ),
+      h(
+        'div',
+        { className: 'glive-target-strip__actions' },
+        pinned ? h('button', { className: 'glive-thread__btn', onClick: () => engine.clearTargetThread(), type: 'button' }, 'Clear') : null,
+        h('button', { className: 'glive-thread__btn', onClick: props.onOpenThreads, type: 'button' }, 'Threads')
+      )
+    )
+  }
+
   function ThreadsView(props) {
-    const [rows, setRows] = useState(null)
+    const [loading, setLoading] = useState(false)
     const [error, setError] = useState('')
+    const [scope, setScope] = useState('all')
+    const [filter, setFilter] = useState('')
+    const [expandedId, setExpandedId] = useState('')
+    const [progressById, setProgressById] = useState({})
+    const [steerId, setSteerId] = useState('')
+    const [steerText, setSteerText] = useState('')
+    const [confirmStopId, setConfirmStopId] = useState('')
+    const [busyId, setBusyId] = useState('')
+    const [feedback, setFeedback] = useState({})
+
+    const load = async () => {
+      setLoading(true)
+      try {
+        await engine.refreshThreads({ scope: 'all' })
+        setError('')
+      } catch (err) {
+        setError((err && err.message) || String(err))
+      } finally {
+        setLoading(false)
+      }
+    }
 
     useEffect(() => {
       if (!props.visible) return undefined
-      let stop = false
-      const load = async () => {
-        try {
-          const [live, stored] = await Promise.all([
-            rpc.request('session.active_list', {}, 10000),
-            rpc.request('session.list', { limit: 12 }, 10000)
-          ])
-          const liveRows = ((live && live.sessions) || []).map(s => ({ id: s.id, title: s.title || 'Untitled', status: s.status, preview: s.preview }))
-          const keys = new Set(((live && live.sessions) || []).map(s => s.session_key))
-          const storedRows = ((stored && stored.sessions) || [])
-            .filter(s => !keys.has(s.id))
-            .map(s => ({ id: s.id, title: s.title || 'Untitled', status: 'saved', preview: s.preview }))
-          if (!stop) {
-            setRows(liveRows.concat(storedRows))
-            setError('')
-          }
-        } catch (err) {
-          if (!stop) setError((err && err.message) || String(err))
-        }
-      }
       void load()
-      const id = window.setInterval(load, 5000)
-      return () => {
-        stop = true
-        window.clearInterval(id)
-      }
+      const id = window.setInterval(() => void engine.refreshThreads({ scope: 'all' }).catch(() => undefined), 5000)
+      return () => window.clearInterval(id)
     }, [props.visible])
 
-    if (error) return h('div', { className: 'glive-empty' }, error)
-    if (!rows) return h('div', { className: 'glive-empty' }, 'Loading threads…')
-    if (!rows.length) return h('div', { className: 'glive-empty' }, 'No threads yet.')
+    const rows = (props.call && props.call.threads) || []
+    const target = props.call && props.call.targetThread
+    const delegation = props.call && props.call.delegation
+    const workingCount = rows.filter(r => r.working).length
+    const activeCount = rows.filter(r => r.kind === 'active').length
+    const recentCount = rows.filter(r => r.kind === 'recent').length
+    const botCount = rows.filter(r => r.kind === 'bot').length
+    const q = filter.trim().toLowerCase()
+    const shown = rows.filter(r => {
+      if (scope !== 'all' && r.kind !== scope) return false
+      if (!q) return true
+      return `${r.title} ${r.displayLabel || ''} ${r.latest || ''} ${r.status || ''}`.toLowerCase().includes(q)
+    })
+
+    const isSelected = row =>
+      Boolean(target && (row.id === target.id || (row.liveId && target.liveId && row.liveId === target.liveId) || (row.storedId && target.storedId && row.storedId === target.storedId)))
+    const isCurrentTask = row => Boolean(delegation && delegation.status === 'working' && (row.id === delegation.sessionId || row.liveId === delegation.sessionId))
+
+    const loadProgress = async row => {
+      setProgressById(prev => Object.assign({}, prev, { [row.id]: { loading: true } }))
+      try {
+        const data = await engine.inspectThread(row.id, 6)
+        setProgressById(prev => Object.assign({}, prev, { [row.id]: { loading: false, data } }))
+      } catch (err) {
+        setProgressById(prev => Object.assign({}, prev, { [row.id]: { loading: false, error: (err && err.message) || String(err) } }))
+      }
+    }
+
+    const toggleProgress = async row => {
+      if (expandedId === row.id) {
+        setExpandedId('')
+        return
+      }
+      setExpandedId(row.id)
+      await loadProgress(row)
+    }
+
+    const sendSteer = async row => {
+      const text = steerText.trim()
+      if (!text) return
+      setBusyId(row.id)
+      try {
+        const res = await engine.steerThread(row.id, text, 'auto')
+        if (res && (res.error || res.refused || res.ambiguous || res.status === 'not_sent')) {
+          setFeedback(prev => Object.assign({}, prev, { [row.id]: { error: true, text: res.reason || res.error || res.note || 'Could not send.' } }))
+        } else {
+          setFeedback(prev => Object.assign({}, prev, { [row.id]: { error: false, text: res && res.delivered_as === 'steer' ? 'Steered running turn.' : 'Sent follow-up.' } }))
+          setSteerText('')
+          setSteerId('')
+        }
+      } finally {
+        setBusyId('')
+      }
+    }
+
+    const confirmStop = async row => {
+      setBusyId(row.id)
+      try {
+        const res = await engine.stopThread(row.id)
+        if (res && res.error) {
+          setFeedback(prev => Object.assign({}, prev, { [row.id]: { error: true, text: res.error } }))
+        } else {
+          setFeedback(prev => Object.assign({}, prev, { [row.id]: { error: false, text: 'Stop requested.' } }))
+        }
+        setConfirmStopId('')
+      } finally {
+        setBusyId('')
+      }
+    }
+
+    const summaryBits = []
+    if (workingCount) summaryBits.push(`${workingCount} running`)
+    if (activeCount) summaryBits.push(`${activeCount} active`)
+    if (recentCount) summaryBits.push(`${recentCount} recent`)
+    if (botCount) summaryBits.push(`${botCount} bot${botCount === 1 ? '' : 's'}`)
+
     return h(
       'div',
-      { className: 'glive-scroll' },
-      rows.map(r =>
+      { style: { display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 } },
+      h(
+        'div',
+        { className: 'glive-threads-bar' },
         h(
           'div',
-          { className: 'glive-thread', key: r.id },
-          h('span', { className: `glive-dot glive-dot--${GL_BUSY_STATUSES[r.status] ? 'busy' : 'idle'}` }),
-          h(
-            'div',
-            { className: 'glive-thread__body' },
-            h('div', { className: 'glive-thread__title' }, h('span', { className: 'glive-strong glive-ellipsis' }, r.title), h('span', { className: 'glive-dim' }, r.status)),
-            r.preview ? h('div', { className: 'glive-dim glive-ellipsis' }, r.preview) : null
+          { className: 'glive-threads-bar__top' },
+          h('span', { className: 'glive-dim glive-small' }, summaryBits.length ? summaryBits.join(' · ') : 'No threads yet'),
+          h('button', { className: 'glive-thread__btn', disabled: loading, onClick: () => void load(), type: 'button' }, loading ? 'Refreshing…' : 'Refresh')
+        ),
+        h(
+          'div',
+          { className: 'glive-threads-filters' },
+          [
+            ['all', `All (${rows.length})`],
+            ['active', `Active (${activeCount})`],
+            ['recent', `Recent (${recentCount})`],
+            ['bot', `Bots (${botCount})`]
+          ].map(([id, label]) =>
+            h('button', { className: scope === id ? 'glive-threads-filter glive-threads-filter--on' : 'glive-threads-filter', key: id, onClick: () => setScope(id), type: 'button' }, label)
           )
-        )
-      )
+        ),
+        rows.length >= 3
+          ? h('input', {
+              className: 'glive-input',
+              onChange: e => setFilter(e.target.value),
+              placeholder: 'Filter threads by title or activity…',
+              style: { padding: '0.28rem 0.5rem', fontSize: '0.74rem' },
+              value: filter
+            })
+          : null
+      ),
+      error ? h('div', { className: 'glive-empty' }, error) : null,
+      !error && !rows.length && loading ? h('div', { className: 'glive-empty' }, 'Loading threads…') : null,
+      !error && !rows.length && !loading ? h('div', { className: 'glive-empty' }, 'No threads yet.') : null,
+      !error && rows.length && !shown.length ? h('div', { className: 'glive-empty' }, 'No threads match this filter.') : null,
+      !error && shown.length
+        ? h(
+            'div',
+            { className: 'glive-scroll' },
+            shown.map(r => {
+              const selected = isSelected(r)
+              const currentTask = isCurrentTask(r)
+              const progress = progressById[r.id]
+              const note = feedback[r.id]
+              const canMessage = r.kind !== 'bot' || Boolean(r.liveId)
+              const cls = `glive-thread${selected ? ' glive-thread--target' : ''}${r.working ? ' glive-thread--working' : ''}`
+
+              return h(
+                'div',
+                { className: cls, key: r.id },
+                h('span', { className: `glive-dot glive-dot--${r.working ? 'busy' : r.kind === 'bot' ? 'bot' : 'idle'}` }),
+                h(
+                  'div',
+                  { className: 'glive-thread__body' },
+                  h(
+                    'div',
+                    { className: 'glive-thread__title' },
+                    h(
+                      'div',
+                      { className: 'glive-thread__heading' },
+                      h('span', { className: 'glive-strong glive-ellipsis' }, r.title),
+                      r.duplicateTitle && r.disambiguator ? h('span', { className: 'glive-badge' }, r.disambiguator) : null
+                    ),
+                    h(
+                      'div',
+                      { className: 'glive-thread__meta' },
+                      selected ? h('span', { className: 'glive-badge glive-badge--accent' }, 'Target') : null,
+                      currentTask ? h('span', { className: 'glive-badge glive-badge--busy' }, 'This call') : null,
+                      h('span', { className: 'glive-dim glive-small' }, [r.kind === 'bot' ? 'bot chat' : r.status, r.recency].filter(Boolean).join(' · '))
+                    )
+                  ),
+                  r.latest ? h('div', { className: 'glive-dim glive-ellipsis' }, r.latest) : null,
+                  h(
+                    'div',
+                    { className: 'glive-thread__actions' },
+                    h(
+                      'button',
+                      {
+                        className: selected ? 'glive-thread__btn glive-thread__btn--on' : 'glive-thread__btn',
+                        onClick: () => (selected ? engine.clearTargetThread() : void engine.selectThread(r)),
+                        type: 'button'
+                      },
+                      selected ? 'Targeted ✓' : 'Target'
+                    ),
+                    h(
+                      'button',
+                      {
+                        className: expandedId === r.id ? 'glive-thread__btn glive-thread__btn--on' : 'glive-thread__btn',
+                        onClick: () => void toggleProgress(r),
+                        type: 'button'
+                      },
+                      expandedId === r.id ? 'Hide progress' : 'Progress'
+                    ),
+                    canMessage
+                      ? h(
+                          'button',
+                          {
+                            className: steerId === r.id ? 'glive-thread__btn glive-thread__btn--on' : 'glive-thread__btn',
+                            onClick: () => {
+                              setSteerId(steerId === r.id ? '' : r.id)
+                              setSteerText('')
+                            },
+                            type: 'button'
+                          },
+                          r.working ? 'Steer' : 'Message'
+                        )
+                      : null,
+                    r.working && confirmStopId !== r.id
+                      ? h('button', { className: 'glive-thread__btn glive-thread__btn--danger', onClick: () => setConfirmStopId(r.id), type: 'button' }, 'Stop')
+                      : null,
+                    r.working && confirmStopId === r.id
+                      ? h(
+                          'span',
+                          { style: { display: 'inline-flex', gap: '0.25rem', alignItems: 'center' } },
+                          h('button', { className: 'glive-thread__btn glive-thread__btn--danger', disabled: busyId === r.id, onClick: () => void confirmStop(r), type: 'button' }, 'Confirm stop'),
+                          h('button', { className: 'glive-thread__btn', onClick: () => setConfirmStopId(''), type: 'button' }, 'Cancel')
+                        )
+                      : null
+                  ),
+                  steerId === r.id
+                    ? h(
+                        'form',
+                        {
+                          className: 'glive-thread-form',
+                          onSubmit: e => {
+                            e.preventDefault()
+                            void sendSteer(r)
+                          }
+                        },
+                        h('input', {
+                          className: 'glive-input',
+                          onChange: e => setSteerText(e.target.value),
+                          placeholder: r.working ? `Steer “${r.title}”…` : `Message “${r.title}”…`,
+                          value: steerText
+                        }),
+                        h('button', { className: 'glive-thread__btn glive-thread__btn--on', disabled: busyId === r.id || !steerText.trim(), type: 'submit' }, r.working ? 'Steer' : 'Send')
+                      )
+                    : null,
+                  note ? h('div', { className: note.error ? 'glive-thread-feedback glive-thread-feedback--error' : 'glive-thread-feedback' }, note.text) : null,
+                  expandedId === r.id && progress
+                    ? h(
+                        'div',
+                        { className: 'glive-thread-panel' },
+                        h(
+                          'div',
+                          { className: 'glive-thread-panel__head' },
+                          h('span', { className: 'glive-strong' }, 'Recent progress'),
+                          h(
+                            'div',
+                            { style: { display: 'flex', gap: '0.25rem' } },
+                            props.live
+                              ? h(
+                                  'button',
+                                  {
+                                    className: 'glive-thread__btn',
+                                    onClick: () => engine.sendText(`Give me a quick progress update on thread “${r.displayLabel || r.title}”.`),
+                                    type: 'button'
+                                  },
+                                  'Brief me in call'
+                                )
+                              : null,
+                            h(
+                              'button',
+                              {
+                                className: 'glive-thread__btn',
+                                onClick: () => void loadProgress(r),
+                                type: 'button'
+                              },
+                              'Reload'
+                            )
+                          )
+                        ),
+                        progress.loading ? h('div', { className: 'glive-dim' }, 'Reading thread…') : null,
+                        progress.error ? h('div', { className: 'glive-thread-feedback glive-thread-feedback--error' }, progress.error) : null,
+                        progress.data && progress.data.latest && !progress.data.messages ? h('div', { className: 'glive-dim' }, progress.data.latest) : null,
+                        progress.data && Array.isArray(progress.data.messages) && progress.data.messages.length
+                          ? progress.data.messages.slice(-5).map((m, idx) =>
+                              h(
+                                'div',
+                                { className: 'glive-thread-panel__msg', key: idx },
+                                h('span', { className: 'glive-thread-panel__who' }, m.role === 'user' ? 'You' : m.role === 'tool' ? 'Tool' : 'Agent'),
+                                h('span', null, glClip(m.text, 220))
+                              )
+                            )
+                          : progress.data && !progress.data.latest
+                            ? h('div', { className: 'glive-dim' }, 'No messages yet.')
+                            : null
+                      )
+                    : null
+                )
+              )
+            })
+          )
+        : null
     )
   }
 
@@ -2995,9 +4189,11 @@
           }
         })
         .catch(err => setStatus({ ok: false, error: (err && err.message) || String(err) }))
+      void engine.refreshThreads({ scope: 'all' }).catch(() => undefined)
     }, [])
 
     const live = isActive(call)
+    const workingThreads = call && call.threads ? call.threads.filter(t => t.working).length : 0
     const settings = (status && status.settings) || {}
     const model = choice.model || call.model || settings.model || 'gemini-3.8-live'
     const voice = choice.voice || call.voice || settings.voice || 'Laomedeia'
@@ -3060,6 +4256,7 @@
             value: persona
           })
         ),
+        h(TargetStrip, { call, onOpenThreads: () => setTab('threads') }),
         live
           ? h(
               'form',
@@ -3085,11 +4282,18 @@
             ['transcript', 'Transcript'],
             ['activity', 'Activity'],
             ['threads', 'Threads']
-          ].map(([id, label]) => h('button', { className: tab === id ? 'glive-tab glive-tab--on' : 'glive-tab', key: id, onClick: () => setTab(id), type: 'button' }, label))
+          ].map(([id, label]) =>
+            h(
+              'button',
+              { className: tab === id ? 'glive-tab glive-tab--on' : 'glive-tab', key: id, onClick: () => setTab(id), type: 'button' },
+              label,
+              id === 'threads' && workingThreads > 0 ? h('span', { className: 'glive-tab-badge' }, workingThreads) : null
+            )
+          )
         ),
         tab === 'transcript' ? h(TranscriptView, { call }) : null,
         tab === 'activity' ? h(ActivityView, { call }) : null,
-        h('div', { style: { display: tab === 'threads' ? 'contents' : 'none' } }, h(ThreadsView, { visible: tab === 'threads' }))
+        h('div', { style: { display: tab === 'threads' ? 'contents' : 'none' } }, h(ThreadsView, { call, live, visible: tab === 'threads' }))
       )
     )
   }
