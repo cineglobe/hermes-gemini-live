@@ -59,6 +59,6 @@ export function installBrowserFakes() {
 export function loadEngine() {
   const source = readFileSync(join(here, '..', 'src', 'engine.js'), 'utf8')
 
-  return new Function(`${source}\nreturn { createGeminiLiveEngine, glCreateOrb, glNoticeShown, glSample, glSymbolFor, glCondense, glPlain, glPromisedAction }`)()
+  return new Function(`${source}\nreturn { createGeminiLiveEngine, glCreateOrb, glNoticeShown, glSample, glSymbolFor, glCondense, glPlain, glPromisedAction, glThreadTitle, glFormatRecency, glAnnotateThreads, glMatchThreads }`)()
 }
 

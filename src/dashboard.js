@@ -258,7 +258,7 @@
         h(
           'div',
           { className: `glive-line glive-line--${t.role}`, key: t.id },
-          h('span', { className: 'glive-line__who' }, t.role === 'user' ? 'You' : t.role === 'assistant' ? call.agentName : 'Update'),
+          h('span', { className: 'glive-line__who' }, t.role === 'user' ? 'You' : t.role === 'assistant' ? props.call.agentName : 'Update'),
           h('span', { className: 'glive-line__text' }, t.text)
         )
       )
@@ -278,7 +278,8 @@
             h(
               'div',
               { className: 'glive-card__head' },
-              h('span', { className: 'glive-strong' }, `${call.agentName} ${d.status === 'working' ? 'is working' : d.status === 'done' ? 'finished' : 'stopped'}`),
+              h('span', { className: 'glive-strong' }, `${props.call.agentName} ${d.status === 'working' ? 'is working' : d.status === 'done' ? 'finished' : 'stopped'}`),
+              d.threadTitle ? h('span', { className: 'glive-badge glive-ellipsis' }, d.threadTitle) : null,
               d.status === 'working' ? h(Button, { onClick: () => void engine.cancelHermes(), size: 'sm', variant: 'secondary' }, 'Stop') : null
             ),
             h('div', { className: 'glive-card__req' }, d.request),
@@ -316,59 +317,346 @@
     )
   }
 
+  function targetSourceLabel(source) {
+    if (source === 'selected') return 'Selected'
+    if (source === 'running_task') return 'Running task'
+    if (source === 'open_chat') return 'On screen'
+    if (source === 'last_task') return 'Last task'
+    return 'Auto'
+  }
+
+  function TargetStrip(props) {
+    const target = engine.effectiveTarget()
+    const pinned = Boolean(props.call && props.call.targetThread)
+    return h(
+      'div',
+      { className: pinned ? 'glive-target-strip glive-target-strip--pinned' : 'glive-target-strip' },
+      h('span', { className: `glive-dot glive-dot--${target && target.working ? 'busy' : pinned ? 'accent' : 'idle'}`, style: { marginTop: 0 } }),
+      h(
+        'div',
+        { className: 'glive-target-strip__info' },
+        h(
+          'div',
+          { className: 'glive-target-strip__row' },
+          h('span', { className: 'glive-dim' }, 'Follow-ups:'),
+          h('span', { className: 'glive-strong glive-ellipsis' }, target ? target.title : 'New thread when needed')
+        ),
+        target ? h('span', { className: 'glive-dim glive-small' }, `${targetSourceLabel(target.source)} · ${target.working ? 'working' : target.status}`) : null
+      ),
+      h(
+        'div',
+        { className: 'glive-target-strip__actions' },
+        pinned ? h('button', { className: 'glive-thread__btn', onClick: () => engine.clearTargetThread(), type: 'button' }, 'Clear') : null,
+        h('button', { className: 'glive-thread__btn', onClick: props.onOpenThreads, type: 'button' }, 'Threads')
+      )
+    )
+  }
+
   function ThreadsView(props) {
-    const [rows, setRows] = useState(null)
+    const [loading, setLoading] = useState(false)
     const [error, setError] = useState('')
+    const [scope, setScope] = useState('all')
+    const [filter, setFilter] = useState('')
+    const [expandedId, setExpandedId] = useState('')
+    const [progressById, setProgressById] = useState({})
+    const [steerId, setSteerId] = useState('')
+    const [steerText, setSteerText] = useState('')
+    const [confirmStopId, setConfirmStopId] = useState('')
+    const [busyId, setBusyId] = useState('')
+    const [feedback, setFeedback] = useState({})
+
+    const load = async () => {
+      setLoading(true)
+      try {
+        await engine.refreshThreads({ scope: 'all' })
+        setError('')
+      } catch (err) {
+        setError((err && err.message) || String(err))
+      } finally {
+        setLoading(false)
+      }
+    }
 
     useEffect(() => {
       if (!props.visible) return undefined
-      let stop = false
-      const load = async () => {
-        try {
-          const [live, stored] = await Promise.all([
-            rpc.request('session.active_list', {}, 10000),
-            rpc.request('session.list', { limit: 12 }, 10000)
-          ])
-          const liveRows = ((live && live.sessions) || []).map(s => ({ id: s.id, title: s.title || 'Untitled', status: s.status, preview: s.preview }))
-          const keys = new Set(((live && live.sessions) || []).map(s => s.session_key))
-          const storedRows = ((stored && stored.sessions) || [])
-            .filter(s => !keys.has(s.id))
-            .map(s => ({ id: s.id, title: s.title || 'Untitled', status: 'saved', preview: s.preview }))
-          if (!stop) {
-            setRows(liveRows.concat(storedRows))
-            setError('')
-          }
-        } catch (err) {
-          if (!stop) setError((err && err.message) || String(err))
-        }
-      }
       void load()
-      const id = window.setInterval(load, 5000)
-      return () => {
-        stop = true
-        window.clearInterval(id)
-      }
+      const id = window.setInterval(() => void engine.refreshThreads({ scope: 'all' }).catch(() => undefined), 5000)
+      return () => window.clearInterval(id)
     }, [props.visible])
 
-    if (error) return h('div', { className: 'glive-empty' }, error)
-    if (!rows) return h('div', { className: 'glive-empty' }, 'Loading threads…')
-    if (!rows.length) return h('div', { className: 'glive-empty' }, 'No threads yet.')
+    const rows = (props.call && props.call.threads) || []
+    const target = props.call && props.call.targetThread
+    const delegation = props.call && props.call.delegation
+    const workingCount = rows.filter(r => r.working).length
+    const activeCount = rows.filter(r => r.kind === 'active').length
+    const recentCount = rows.filter(r => r.kind === 'recent').length
+    const botCount = rows.filter(r => r.kind === 'bot').length
+    const q = filter.trim().toLowerCase()
+    const shown = rows.filter(r => {
+      if (scope !== 'all' && r.kind !== scope) return false
+      if (!q) return true
+      return `${r.title} ${r.displayLabel || ''} ${r.latest || ''} ${r.status || ''}`.toLowerCase().includes(q)
+    })
+
+    const isSelected = row =>
+      Boolean(target && (row.id === target.id || (row.liveId && target.liveId && row.liveId === target.liveId) || (row.storedId && target.storedId && row.storedId === target.storedId)))
+    const isCurrentTask = row => Boolean(delegation && delegation.status === 'working' && (row.id === delegation.sessionId || row.liveId === delegation.sessionId))
+
+    const loadProgress = async row => {
+      setProgressById(prev => Object.assign({}, prev, { [row.id]: { loading: true } }))
+      try {
+        const data = await engine.inspectThread(row.id, 6)
+        setProgressById(prev => Object.assign({}, prev, { [row.id]: { loading: false, data } }))
+      } catch (err) {
+        setProgressById(prev => Object.assign({}, prev, { [row.id]: { loading: false, error: (err && err.message) || String(err) } }))
+      }
+    }
+
+    const toggleProgress = async row => {
+      if (expandedId === row.id) {
+        setExpandedId('')
+        return
+      }
+      setExpandedId(row.id)
+      await loadProgress(row)
+    }
+
+    const sendSteer = async row => {
+      const text = steerText.trim()
+      if (!text) return
+      setBusyId(row.id)
+      try {
+        const res = await engine.steerThread(row.id, text, 'auto')
+        if (res && (res.error || res.refused || res.ambiguous || res.status === 'not_sent')) {
+          setFeedback(prev => Object.assign({}, prev, { [row.id]: { error: true, text: res.reason || res.error || res.note || 'Could not send.' } }))
+        } else {
+          setFeedback(prev => Object.assign({}, prev, { [row.id]: { error: false, text: res && res.delivered_as === 'steer' ? 'Steered running turn.' : 'Sent follow-up.' } }))
+          setSteerText('')
+          setSteerId('')
+        }
+      } finally {
+        setBusyId('')
+      }
+    }
+
+    const confirmStop = async row => {
+      setBusyId(row.id)
+      try {
+        const res = await engine.stopThread(row.id)
+        if (res && res.error) {
+          setFeedback(prev => Object.assign({}, prev, { [row.id]: { error: true, text: res.error } }))
+        } else {
+          setFeedback(prev => Object.assign({}, prev, { [row.id]: { error: false, text: 'Stop requested.' } }))
+        }
+        setConfirmStopId('')
+      } finally {
+        setBusyId('')
+      }
+    }
+
+    const summaryBits = []
+    if (workingCount) summaryBits.push(`${workingCount} running`)
+    if (activeCount) summaryBits.push(`${activeCount} active`)
+    if (recentCount) summaryBits.push(`${recentCount} recent`)
+    if (botCount) summaryBits.push(`${botCount} bot${botCount === 1 ? '' : 's'}`)
+
     return h(
       'div',
-      { className: 'glive-scroll' },
-      rows.map(r =>
+      { style: { display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 } },
+      h(
+        'div',
+        { className: 'glive-threads-bar' },
         h(
           'div',
-          { className: 'glive-thread', key: r.id },
-          h('span', { className: `glive-dot glive-dot--${GL_BUSY_STATUSES[r.status] ? 'busy' : 'idle'}` }),
-          h(
-            'div',
-            { className: 'glive-thread__body' },
-            h('div', { className: 'glive-thread__title' }, h('span', { className: 'glive-strong glive-ellipsis' }, r.title), h('span', { className: 'glive-dim' }, r.status)),
-            r.preview ? h('div', { className: 'glive-dim glive-ellipsis' }, r.preview) : null
+          { className: 'glive-threads-bar__top' },
+          h('span', { className: 'glive-dim glive-small' }, summaryBits.length ? summaryBits.join(' · ') : 'No threads yet'),
+          h('button', { className: 'glive-thread__btn', disabled: loading, onClick: () => void load(), type: 'button' }, loading ? 'Refreshing…' : 'Refresh')
+        ),
+        h(
+          'div',
+          { className: 'glive-threads-filters' },
+          [
+            ['all', `All (${rows.length})`],
+            ['active', `Active (${activeCount})`],
+            ['recent', `Recent (${recentCount})`],
+            ['bot', `Bots (${botCount})`]
+          ].map(([id, label]) =>
+            h('button', { className: scope === id ? 'glive-threads-filter glive-threads-filter--on' : 'glive-threads-filter', key: id, onClick: () => setScope(id), type: 'button' }, label)
           )
-        )
-      )
+        ),
+        rows.length >= 3
+          ? h('input', {
+              className: 'glive-input',
+              onChange: e => setFilter(e.target.value),
+              placeholder: 'Filter threads by title or activity…',
+              style: { padding: '0.28rem 0.5rem', fontSize: '0.74rem' },
+              value: filter
+            })
+          : null
+      ),
+      error ? h('div', { className: 'glive-empty' }, error) : null,
+      !error && !rows.length && loading ? h('div', { className: 'glive-empty' }, 'Loading threads…') : null,
+      !error && !rows.length && !loading ? h('div', { className: 'glive-empty' }, 'No threads yet.') : null,
+      !error && rows.length && !shown.length ? h('div', { className: 'glive-empty' }, 'No threads match this filter.') : null,
+      !error && shown.length
+        ? h(
+            'div',
+            { className: 'glive-scroll' },
+            shown.map(r => {
+              const selected = isSelected(r)
+              const currentTask = isCurrentTask(r)
+              const progress = progressById[r.id]
+              const note = feedback[r.id]
+              const canMessage = r.kind !== 'bot' || Boolean(r.liveId)
+              const cls = `glive-thread${selected ? ' glive-thread--target' : ''}${r.working ? ' glive-thread--working' : ''}`
+
+              return h(
+                'div',
+                { className: cls, key: r.id },
+                h('span', { className: `glive-dot glive-dot--${r.working ? 'busy' : r.kind === 'bot' ? 'bot' : 'idle'}` }),
+                h(
+                  'div',
+                  { className: 'glive-thread__body' },
+                  h(
+                    'div',
+                    { className: 'glive-thread__title' },
+                    h(
+                      'div',
+                      { className: 'glive-thread__heading' },
+                      h('span', { className: 'glive-strong glive-ellipsis' }, r.title),
+                      r.duplicateTitle && r.disambiguator ? h('span', { className: 'glive-badge' }, r.disambiguator) : null
+                    ),
+                    h(
+                      'div',
+                      { className: 'glive-thread__meta' },
+                      selected ? h('span', { className: 'glive-badge glive-badge--accent' }, 'Target') : null,
+                      currentTask ? h('span', { className: 'glive-badge glive-badge--busy' }, 'This call') : null,
+                      h('span', { className: 'glive-dim glive-small' }, [r.kind === 'bot' ? 'bot chat' : r.status, r.recency].filter(Boolean).join(' · '))
+                    )
+                  ),
+                  r.latest ? h('div', { className: 'glive-dim glive-ellipsis' }, r.latest) : null,
+                  h(
+                    'div',
+                    { className: 'glive-thread__actions' },
+                    h(
+                      'button',
+                      {
+                        className: selected ? 'glive-thread__btn glive-thread__btn--on' : 'glive-thread__btn',
+                        onClick: () => (selected ? engine.clearTargetThread() : void engine.selectThread(r)),
+                        type: 'button'
+                      },
+                      selected ? 'Targeted ✓' : 'Target'
+                    ),
+                    h(
+                      'button',
+                      {
+                        className: expandedId === r.id ? 'glive-thread__btn glive-thread__btn--on' : 'glive-thread__btn',
+                        onClick: () => void toggleProgress(r),
+                        type: 'button'
+                      },
+                      expandedId === r.id ? 'Hide progress' : 'Progress'
+                    ),
+                    canMessage
+                      ? h(
+                          'button',
+                          {
+                            className: steerId === r.id ? 'glive-thread__btn glive-thread__btn--on' : 'glive-thread__btn',
+                            onClick: () => {
+                              setSteerId(steerId === r.id ? '' : r.id)
+                              setSteerText('')
+                            },
+                            type: 'button'
+                          },
+                          r.working ? 'Steer' : 'Message'
+                        )
+                      : null,
+                    r.working && confirmStopId !== r.id
+                      ? h('button', { className: 'glive-thread__btn glive-thread__btn--danger', onClick: () => setConfirmStopId(r.id), type: 'button' }, 'Stop')
+                      : null,
+                    r.working && confirmStopId === r.id
+                      ? h(
+                          'span',
+                          { style: { display: 'inline-flex', gap: '0.25rem', alignItems: 'center' } },
+                          h('button', { className: 'glive-thread__btn glive-thread__btn--danger', disabled: busyId === r.id, onClick: () => void confirmStop(r), type: 'button' }, 'Confirm stop'),
+                          h('button', { className: 'glive-thread__btn', onClick: () => setConfirmStopId(''), type: 'button' }, 'Cancel')
+                        )
+                      : null
+                  ),
+                  steerId === r.id
+                    ? h(
+                        'form',
+                        {
+                          className: 'glive-thread-form',
+                          onSubmit: e => {
+                            e.preventDefault()
+                            void sendSteer(r)
+                          }
+                        },
+                        h('input', {
+                          className: 'glive-input',
+                          onChange: e => setSteerText(e.target.value),
+                          placeholder: r.working ? `Steer “${r.title}”…` : `Message “${r.title}”…`,
+                          value: steerText
+                        }),
+                        h('button', { className: 'glive-thread__btn glive-thread__btn--on', disabled: busyId === r.id || !steerText.trim(), type: 'submit' }, r.working ? 'Steer' : 'Send')
+                      )
+                    : null,
+                  note ? h('div', { className: note.error ? 'glive-thread-feedback glive-thread-feedback--error' : 'glive-thread-feedback' }, note.text) : null,
+                  expandedId === r.id && progress
+                    ? h(
+                        'div',
+                        { className: 'glive-thread-panel' },
+                        h(
+                          'div',
+                          { className: 'glive-thread-panel__head' },
+                          h('span', { className: 'glive-strong' }, 'Recent progress'),
+                          h(
+                            'div',
+                            { style: { display: 'flex', gap: '0.25rem' } },
+                            props.live
+                              ? h(
+                                  'button',
+                                  {
+                                    className: 'glive-thread__btn',
+                                    onClick: () => engine.sendText(`Give me a quick progress update on thread “${r.displayLabel || r.title}”.`),
+                                    type: 'button'
+                                  },
+                                  'Brief me in call'
+                                )
+                              : null,
+                            h(
+                              'button',
+                              {
+                                className: 'glive-thread__btn',
+                                onClick: () => void loadProgress(r),
+                                type: 'button'
+                              },
+                              'Reload'
+                            )
+                          )
+                        ),
+                        progress.loading ? h('div', { className: 'glive-dim' }, 'Reading thread…') : null,
+                        progress.error ? h('div', { className: 'glive-thread-feedback glive-thread-feedback--error' }, progress.error) : null,
+                        progress.data && progress.data.latest && !progress.data.messages ? h('div', { className: 'glive-dim' }, progress.data.latest) : null,
+                        progress.data && Array.isArray(progress.data.messages) && progress.data.messages.length
+                          ? progress.data.messages.slice(-5).map((m, idx) =>
+                              h(
+                                'div',
+                                { className: 'glive-thread-panel__msg', key: idx },
+                                h('span', { className: 'glive-thread-panel__who' }, m.role === 'user' ? 'You' : m.role === 'tool' ? 'Tool' : 'Agent'),
+                                h('span', null, glClip(m.text, 220))
+                              )
+                            )
+                          : progress.data && !progress.data.latest
+                            ? h('div', { className: 'glive-dim' }, 'No messages yet.')
+                            : null
+                      )
+                    : null
+                )
+              )
+            })
+          )
+        : null
     )
   }
 
@@ -391,9 +679,11 @@
           }
         })
         .catch(err => setStatus({ ok: false, error: (err && err.message) || String(err) }))
+      void engine.refreshThreads({ scope: 'all' }).catch(() => undefined)
     }, [])
 
     const live = isActive(call)
+    const workingThreads = call && call.threads ? call.threads.filter(t => t.working).length : 0
     const settings = (status && status.settings) || {}
     const model = choice.model || call.model || settings.model || 'gemini-3.8-live'
     const voice = choice.voice || call.voice || settings.voice || 'Laomedeia'
@@ -456,6 +746,7 @@
             value: persona
           })
         ),
+        h(TargetStrip, { call, onOpenThreads: () => setTab('threads') }),
         live
           ? h(
               'form',
@@ -481,11 +772,18 @@
             ['transcript', 'Transcript'],
             ['activity', 'Activity'],
             ['threads', 'Threads']
-          ].map(([id, label]) => h('button', { className: tab === id ? 'glive-tab glive-tab--on' : 'glive-tab', key: id, onClick: () => setTab(id), type: 'button' }, label))
+          ].map(([id, label]) =>
+            h(
+              'button',
+              { className: tab === id ? 'glive-tab glive-tab--on' : 'glive-tab', key: id, onClick: () => setTab(id), type: 'button' },
+              label,
+              id === 'threads' && workingThreads > 0 ? h('span', { className: 'glive-tab-badge' }, workingThreads) : null
+            )
+          )
         ),
         tab === 'transcript' ? h(TranscriptView, { call }) : null,
         tab === 'activity' ? h(ActivityView, { call }) : null,
-        h('div', { style: { display: tab === 'threads' ? 'contents' : 'none' } }, h(ThreadsView, { visible: tab === 'threads' }))
+        h('div', { style: { display: tab === 'threads' ? 'contents' : 'none' } }, h(ThreadsView, { call, live, visible: tab === 'threads' }))
       )
     )
   }
