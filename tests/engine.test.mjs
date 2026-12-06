@@ -242,6 +242,20 @@ test('ask_hermes refuses to pile onto a chat that is busy with other work', asyn
   await t.engine.stop()
 })
 
+test('ask_hermes runs in a session it just created even while that session is still starting', async () => {
+  installBrowserFakes()
+  const gateway = fakeGateway()
+  // A host that builds the agent eagerly reports a brand-new session as starting for many seconds.
+  const base = gateway.state.sessions[0]
+  gateway.state.sessions = ['live-1', 'new-2', 'new-3'].map(id => ({ ...base, id, status: 'starting' }))
+  const t = makeEngine({ gateway })
+  await t.engine.start({})
+  const res = await call(t.sockets()[0], 'ask_hermes', { request: 'check my list', where: 'new' })
+  assert.equal(res.status, 'started')
+  assert.ok(gateway.calls.some(c => c.method === 'prompt.submit' && c.params.text === 'check my list'))
+  await t.engine.stop()
+})
+
 test('updates never interrupt the model mid-answer', async () => {
   installBrowserFakes()
   const t = makeEngine()

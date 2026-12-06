@@ -2238,7 +2238,8 @@
 
         const target = await taskTarget(args, previous)
 
-        if (target.sessionId) {
+        // A session this call just created has no other work; it may still report starting.
+        if (target.sessionId && !target.fresh) {
           const live = await env.rpc('session.active_list', {}, 10000).catch(() => null)
           const row = ((live && live.sessions) || []).find(s => s.id === target.sessionId)
 
