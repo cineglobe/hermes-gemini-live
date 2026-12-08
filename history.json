@@ -1,0 +1,127 @@
+{
+  "repo": "cineglobe/hermes-gemini-live",
+  "updated_at": "2026-12-08T11:33:24Z",
+  "latest": {
+    "stars": 2,
+    "forks": 2,
+    "watchers": 0,
+    "open_issues": 1,
+    "rolling_14d_clones": 364,
+    "rolling_14d_unique_cloners": 236,
+    "rolling_14d_views": 45,
+    "rolling_14d_unique_visitors": 24
+  },
+  "referrers": [
+    {
+      "referrer": "Google",
+      "count": 7,
+      "uniques": 5
+    },
+    {
+      "referrer": "github.com",
+      "count": 1,
+      "uniques": 1
+    }
+  ],
+  "days": {
+    "2026-11-23": {
+      "clones": 23,
+      "unique_cloners": 12,
+      "views": 0,
+      "unique_visitors": 0
+    },
+    "2026-11-24": {
+      "clones": 18,
+      "unique_cloners": 8,
+      "views": 0,
+      "unique_visitors": 0
+    },
+    "2026-11-25": {
+      "clones": 28,
+      "unique_cloners": 22,
+      "views": 1,
+      "unique_visitors": 1
+    },
+    "2026-11-26": {
+      "clones": 26,
+      "unique_cloners": 19,
+      "views": 2,
+      "unique_visitors": 2
+    },
+    "2026-11-27": {
+      "clones": 25,
+      "unique_cloners": 14,
+      "views": 1,
+      "unique_visitors": 1
+    },
+    "2026-11-28": {
+      "clones": 25,
+      "unique_cloners": 18,
+      "views": 3,
+      "unique_visitors": 3
+    },
+    "2026-11-29": {
+      "clones": 19,
+      "unique_cloners": 12,
+      "views": 1,
+      "unique_visitors": 1
+    },
+    "2026-11-30": {
+      "clones": 11,
+      "unique_cloners": 9,
+      "views": 0,
+      "unique_visitors": 0
+    },
+    "2026-12-01": {
+      "clones": 23,
+      "unique_cloners": 15,
+      "views": 9,
+      "unique_visitors": 4
+    },
+    "2026-12-02": {
+      "clones": 28,
+      "unique_cloners": 21,
+      "views": 3,
+      "unique_visitors": 3
+    },
+    "2026-12-03": {
+      "clones": 31,
+      "unique_cloners": 20,
+      "views": 5,
+      "unique_visitors": 3
+    },
+    "2026-12-04": {
+      "clones": 36,
+      "unique_cloners": 28,
+      "views": 1,
+      "unique_visitors": 1
+    },
+    "2026-12-05": {
+      "clones": 23,
+      "unique_cloners": 18,
+      "views": 12,
+      "unique_visitors": 5
+    },
+    "2026-12-06": {
+      "clones": 47,
+      "unique_cloners": 28,
+      "views": 1,
+      "unique_visitors": 1
+    },
+    "2026-12-07": {
+      "clones": 24,
+      "unique_cloners": 18,
+      "views": 6,
+      "unique_visitors": 2
+    },
+    "2026-12-08": {
+      "clones": 0,
+      "unique_cloners": 0,
+      "views": 0,
+      "unique_visitors": 0,
+      "stars": 2,
+      "forks": 2,
+      "open_issues": 1
+    }
+  }
+}
