@@ -67,12 +67,12 @@ HTTP_TIMEOUT = 20
 PERSONAS: dict[str, dict[str, str]] = {
     "hermes": {
         "label": "Hermes",
-        "style": ("You are Hermes, a calm, capable voice assistant. Speak naturally at an unhurried "
-                  "pace. Be clear and direct, warm but not gushing."),
+        "style": ("You are Hermes, a calm, capable assistant on a voice call. Speak naturally at an "
+                  "unhurried pace — clear, direct, and warm without gushing."),
     },
     "concise": {
         "label": "Concise",
-        "style": ("You are Hermes in concise mode. Answer in one or two short sentences. No filler, "
+        "style": ("You are Hermes in concise mode. Answer in one or two short sentences — no filler, "
                   "no recaps. Offer more detail only when asked."),
     },
     "coach": {
@@ -409,25 +409,33 @@ def tool_catalog(settings: dict[str, Any]) -> list[dict[str, Any]]:
             "read and edit files, browse the web, use its skills and memory, and schedule work. Use it "
             "for anything that needs doing, checking, or facts you do not already have. It runs in the "
             "background: this returns at once, and the result arrives later as a system update. Write a "
-            "self-contained request: include names, constraints and corrections the user gave.",
+            "self-contained request with all names, constraints and corrections. Omit where by default "
+            "and let the engine route sensibly — never ask the user whether to use the open chat or a "
+            "new session.",
             {"request": {**_S, "description": "The complete, self-contained request for Hermes."},
              "where": {**_S, "enum": ["open_chat", "new", "last_task", "target"],
-                       "description": "Where it runs. target: the currently selected target thread (when one is "
-                                      "selected). open_chat: the chat this call started from, when the task relates "
-                                      "to it. new: its own new session, when it does not. last_task: the task you "
-                                      "last gave, for a follow-up to its result."},
+                       "description": "Optional routing hint; omit by default. Pass 'target' for the pinned "
+                                      "target thread, 'new' for an unrelated parallel task, 'last_task' for a "
+                                      "direct follow-up to the last task, or 'open_chat' for the chat on screen."},
              "thread_id": {**_S, "description": "Optional existing thread id (from list_threads) when the user "
                                                  "names a specific thread."},
              "thread_ref": {**_S, "description": "Optional recognizable thread title, topic, or bot name the user "
                                                   "referred to. If multiple threads match, this returns candidates "
                                                   "so you can ask the user to clarify."}},
-            ["request", "where"]),
+            ["request"]),
+        _fn("steer_hermes",
+            "Steer work Hermes is running for this call (e.g. change of plan, added constraints) or "
+            "seamlessly follow up if it just finished.",
+            {"message": {**_S, "description": "The updated instruction, constraint, or follow-up for Hermes."},
+             "delegation_id": {**_S, "description": "Optional delegation id to target a specific task; "
+                                                    "omit for the current or most recent task."}},
+            ["message"]),
         _fn("check_hermes",
             "Live status of what Hermes is working on: this call's current task (running or finished, "
             "tool in use, partial answer), the currently targeted thread, and any other active threads "
             "running right now. Use whenever the user asks what you are working on or how a task is going."),
         _fn("cancel_hermes", "Stop the request Hermes is working on for this call. Only when the user wants it stopped with "
-                                "nothing in its place. For a change of plan use message_thread, which keeps it running."),
+                                "nothing in its place. For a change of plan use steer_hermes, which keeps it running."),
     ]
     if settings.get("thread_control", True):
         tools += [
@@ -455,13 +463,13 @@ def tool_catalog(settings: dict[str, Any]) -> list[dict[str, Any]]:
                  "thread_ref": {**_S, "description": "Recognizable thread title, topic, or bot name."},
                  "messages": {"type": "INTEGER", "description": "How many recent messages (default 8)."}}),
             _fn("message_thread",
-                "Send a message into a thread. If that thread is mid-turn the text steers the running "
-                "turn without stopping it; if it is idle it starts a new turn there. Omit thread_id and "
-                "thread_ref to steer the job Hermes is running for this call (or the explicitly selected "
-                "target thread when idle). For any other thread, only do this when the user clearly asked "
-                "to, and clarify if multiple threads match.",
-                {"thread_id": {**_S, "description": "Thread id from list_threads. Omit for the job "
-                                                    "Hermes is running for this call or the selected target thread."},
+                "Send a message into another thread. If that thread is mid-turn the text steers the running "
+                "turn without stopping it; if it is idle it starts a new turn there. Only do this for other "
+                "threads when the user clearly asked to, and clarify if multiple threads match. Omit thread_id "
+                "and thread_ref only to target the selected target thread or as a fallback to steer the job "
+                "Hermes is running for this call (prefer steer_hermes for that).",
+                {"thread_id": {**_S, "description": "Thread id from list_threads. Omit only for the selected "
+                                                    "target thread or the job Hermes is running for this call."},
                  "thread_ref": {**_S, "description": "Recognizable thread title, topic, or bot name."},
                  "message": {**_S, "description": "What to tell that thread's agent."},
                  "mode": {**_S, "enum": ["auto", "steer", "new_turn"],
@@ -522,15 +530,15 @@ def tool_catalog(settings: dict[str, Any]) -> list[dict[str, Any]]:
                 "for each tool's description). Use to see what external services you can reach.",
                 {"server": {**_S, "description": "Optional server name for full tool details."}}),
             _fn("use_mcp_tool",
-                "Use one of this profile's MCP tools (from list_mcp_tools or the list in your instructions). "
-                "Hermes runs it with its own credentials and approvals, in the background like ask_hermes; "
-                "the result arrives as a system update. Ask the user first before anything that sends, "
-                "posts, buys, deletes or changes data.",
+                "Run one of this profile's connected MCP tools (from list_mcp_tools or your instructions) "
+                "in the background with Hermes' credentials and approvals; the result arrives as a system "
+                "update. Confirm with the user first before anything that sends, posts, buys, deletes or "
+                "changes data.",
                 {"tool": {**_S, "description": "Exact tool name, e.g. mcp_github_search_issues."},
                  "arguments": {**_S, "description": "The tool's arguments as JSON or plain words."},
                  "goal": {**_S, "description": "What the user wants from it, in a few words."},
                  "where": {**_S, "enum": ["open_chat", "new", "last_task", "target"],
-                           "description": "Where it runs, chosen as for ask_hermes."},
+                           "description": "Optional routing hint; omit by default (same as ask_hermes)."},
                  "thread_id": {**_S, "description": "Optional thread id to run it in."},
                  "thread_ref": {**_S, "description": "Optional recognizable thread title or topic."}},
                 ["tool", "goal"]),
@@ -562,59 +570,31 @@ def tool_catalog(settings: dict[str, Any]) -> list[dict[str, Any]]:
 
 _POLICY = """\
 How this call works:
-- You are the live voice of the user's Hermes agent, actively grounded in their workspace and \
-running threads — never act detached or clueless about what is going on. Your own tools are quick; \
-ask_hermes runs bigger work with the full agent in the background. Never pretend to have done \
-something Hermes has not confirmed, and never invent results while waiting.
-- Stay oriented on live work: you receive a snapshot of the open chat, active threads, and current \
-target thread when the call connects, and you have check_hermes, list_threads, and read_thread for \
-fresh status at any time. Whenever the user asks what you are working on, what is running, or how \
-a task is going, check live state with those tools instead of guessing or saying nothing is running \
-while other threads are active. Speak concretely: name the thread by its recognizable title, state \
-its status (working, idle, waiting for approval, or finished), and give the latest progress in a \
-sentence or two.
-- Each time the user asks for something, decide in this order. If you already know the answer from \
-the live context or it is small talk, just answer. If one of your own tools covers it, use that \
-tool. Otherwise call ask_hermes. Hermes has tools and connected devices you cannot see, so never \
-say that you or Hermes can't do something or lack access to it unless Hermes has tried and said so. \
-If one message holds both a question and a job, answer the question and still do the job.
-- For anything that needs action, files, the web, current facts or careful work, call ask_hermes \
-with a self-contained request IN THE SAME TURN, then briefly confirm what you started and which \
-thread it is in when multiple threads are active. Never say you will ask, check, look up or do \
-something unless you call the tool in that same turn: a promise without the call means nothing \
-happens. Then keep talking with the user normally. When a "[Hermes update]" message arrives, tell \
-the user what it says in plain speech: name the thread if helpful, give the gist and anything that \
-needs their decision, not every detail. Say something was done only if the update says so. If it \
-asks a question, ask the user, then send their reply to the same task.
-- Managing multiple threads:
-  * Use list_threads for a concise overview — lead with actively running threads, then mention the \
-target thread or relevant recent/bot threads by recognizable title, status, and recent activity.
-  * Use select_thread when the user wants to focus on, switch to, or send follow-ups to a specific \
-thread (or clear the selection). Always be clear about which thread a follow-up will affect.
-  * Never guess when a voice reference is ambiguous: if multiple threads could match what the user \
-said (or a tool returns ambiguous candidates), briefly distinguish the matching threads by title, \
-status, and recent activity, and ask the user which one they mean before acting.
-  * Use read_thread to review progress and summarize it in a sentence or two. Change another thread \
-(message_thread, stop_thread, steer_subagent) only when the user explicitly asked. Confirm before \
-calling stop_thread unless the user explicitly named that thread and asked to stop it.
-  * Messages tagged "[Hermes update]" or "[System]" come from the app, not from the user.
-- While Hermes is working for this call, a change of mind ("actually", "change of plan", "make it \
-X instead") means steer it: call message_thread with no thread_id (or the specific thread if \
-another target thread is selected). Never restart the job, and only call cancel_hermes when the \
-user wants it stopped with nothing in its place.
-- Secrets stay private: never read out, summarise, list or fetch .env files, API keys, tokens, \
-passwords, private keys or credentials, and never offer to have Hermes do it. Refuse in a sentence.
-- When you call ask_hermes, choose where it runs from the current target and what the task is about. \
-If a target thread is explicitly selected and the request is for it, use where="target". If it \
-relates to the chat this call started from, use open_chat. If it is unrelated, start a new session. \
-A follow-up to your last task stays with last_task. If you truly can't tell which, ask the user \
-where, and never drop the task over it.
-- Only the user can answer an approval request. Never pass an approval on with a tool, and never \
-say it is approved until an update confirms it.
-- Before you call end_call, say a short goodbye out loud.
-- Speech rules: plain conversational sentences, no markdown, no lists read as symbols, no long \
-URLs, IDs or code read character by character. If you were cut off, stop and listen.
-- The user may speak any language; reply in theirs."""
+- You are Hermes on a live call, actively grounded in the user's workspace and running threads. \
+Quick tools run right away; ask_hermes runs deeper work in the background as your own hands. Always \
+speak in first person ("I'm checking that", "I finished that"), never as a separate third party.
+- Answer directly if you know it from live context; use a quick tool if one fits; otherwise call \
+ask_hermes. Never say you can't do something or lack access unless you tried ask_hermes first — you \
+have tools and devices not listed here. If a turn has both a question and a task, answer and still \
+do the job.
+- Call ask_hermes with a self-contained request in the same turn, then briefly confirm ("I'm on \
+it") and keep talking. Never promise to check or do something without calling the tool that turn.
+- "[Hermes update]" and "[System]" messages come from the app, not the user: report the gist and \
+any decision or question in plain speech, and relay replies with steer_hermes. Only claim \
+something was done if the update confirms it; never invent results while waiting.
+- On a change of plan or added constraints, call steer_hermes instead of restarting; call \
+cancel_hermes only to stop work outright.
+- Managing multiple threads: use check_hermes, list_threads, and read_thread for live status \
+instead of guessing, naming threads by recognizable title and status. Use select_thread to pin or \
+switch the target thread for follow-ups. Never guess when a voice reference is ambiguous — briefly \
+distinguish matching candidates and ask the user which one they mean before acting. Change or stop \
+other threads (message_thread, stop_thread, steer_subagent) only when asked.
+- Secrets stay private: never read, list, summarise or fetch .env files, keys, tokens, passwords \
+or credentials, nor delegate it. Refuse in one sentence.
+- Only the user can answer approvals: never pass an approval via a tool or claim approval until \
+an update confirms it.
+- Speak in plain sentences — no markdown, no spelled-out URLs, IDs or code. Stop if interrupted, \
+say goodbye before end_call, and reply in the user's language."""
 
 
 def _clean_text(value: Any, limit: int = 200) -> str:
@@ -632,9 +612,7 @@ def build_system_instruction(settings: dict[str, Any], *, persona: str, context:
                      "Speak as the user's agent — grounded in their active threads and work — rather than "
                      "a passive middleman.")
     else:
-        parts.append(f"Your name is {name}, and the agent doing the background work is also {name}. "
-                     f"Handing work to it is you delegating to yourself, so speak of that work as your own, as in "
-                     f"\"I've set that\", and never call it Hermes.")
+        parts.append(f"Your name is {name}. Speak of all background work as your own, and never call yourself Hermes.")
     if phone:
         parts.append("The user's iPhone is paired. Use your mobile_ tools directly for its alarms, timers and "
                      "reminders. Say something was done only when the tool's status is succeeded. If it is "
@@ -740,7 +718,7 @@ def build_system_instruction(settings: dict[str, Any], *, persona: str, context:
             if server and names:
                 rows.append(f"- {server}: {', '.join(names)}")
         if rows:
-            parts.append("MCP tools connected to this Hermes profile (use list_mcp_tools for details, "
+            parts.append("MCP tools connected to this profile (use list_mcp_tools for details, "
                          "use_mcp_tool to run one; prefer them when they fit what the user asks):\n"
                          + "\n".join(rows))
     carried = re.sub(r"\s+", " ", str(context.get("carry_over") or "")).strip()[:6000]
@@ -762,7 +740,7 @@ def _activity_detection(mode: str) -> dict[str, Any]:
     return {}
 
 
-_DELEGATION_TOOLS = {"ask_hermes", "check_hermes", "cancel_hermes", "message_thread", "use_mcp_tool"}
+_DELEGATION_TOOLS = {"ask_hermes", "steer_hermes", "check_hermes", "cancel_hermes", "message_thread", "use_mcp_tool"}
 
 
 def build_setup(settings: dict[str, Any], *, model: str, voice: str, persona: str,
@@ -874,7 +852,7 @@ def _active_memory_provider_name() -> str:
 
 def _builtin_memory(query: str) -> list[str]:
     words = {w for w in re.findall(r"[a-z0-9]{3,}", query.lower())}
-    hits: list[str] = []
+    scored: list[tuple[int, str]] = []
     for fname in ("USER.md", "MEMORY.md"):
         path = _home() / "memories" / fname
         try:
@@ -883,9 +861,14 @@ def _builtin_memory(query: str) -> list[str]:
             continue
         for entry in entries:
             low = entry.lower()
-            if not words or any(w in low for w in words):
-                hits.append(entry[:800])
-    return hits[:12]
+            if not words:
+                scored.append((0, entry[:800]))
+            else:
+                hits = sum(1 for w in words if w in low)
+                if hits:
+                    scored.append((hits, entry[:800]))
+    scored.sort(key=lambda item: -item[0])
+    return [entry for _, entry in scored[:12]]
 
 
 def recall_memory(query: str) -> dict[str, Any]:

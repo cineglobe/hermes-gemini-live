@@ -38,7 +38,7 @@ def test_session_locks_setup_and_never_returns_the_key(home, core, monkeypatch):
     assert setup["model"] == "models/gemini-3.8-live"
     assert setup["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"] == "Kore"
     names = {d["name"] for d in setup["tools"][0]["functionDeclarations"]}
-    assert {"ask_hermes", "list_threads", "message_thread", "recall_memory", "end_call"} <= names
+    assert {"ask_hermes", "steer_hermes", "list_threads", "message_thread", "recall_memory", "end_call"} <= names
     assert {r["name"] for r in out["tools"]} == names  # every declared tool has a client route
 
 
@@ -90,7 +90,7 @@ def test_settings_drive_tools_and_personas(home, core, monkeypatch):
     out = core.create_session({"persona": "pirate-captain"})
     setup = calls[-1]["body"]["bidiGenerateContentSetup"]
     names = {d["name"] for d in setup["tools"][0]["functionDeclarations"]}
-    assert "system_check" in names and "list_threads" not in names
+    assert "system_check" in names and "list_threads" not in names and "steer_hermes" in names
     assert not any("googleSearch" in t for t in setup["tools"])
     assert setup["model"] == "models/gemini-3.8-live-extended-thinking"
     assert out["persona"] == "pirate-captain"
@@ -121,6 +121,50 @@ def test_builtin_memory_recall(home, core):
     out = core.recall_memory("what is the codename of the project")
     assert any("BLUEBIRD" in e for e in out["builtin"])
     assert not any("metric" in e for e in out["builtin"])
+
+
+def test_builtin_memory_ranks_by_distinct_keyword_hits(home, core):
+    low_matches = [f"Entry {i}: deploy deploy deploy notes." for i in range(13)]
+    (home.path / "memories" / "USER.md").write_text(
+        "\n§\n".join([
+            "First tie: deploy checklist.",
+            *low_matches,
+            "Second tie: deploy runbook.",
+            "Three hits: deploy staging cluster.",
+        ]),
+        encoding="utf-8",
+    )
+    (home.path / "memories" / "MEMORY.md").write_text(
+        "Best match: deploy staging cluster rollback steps.\n§\nUnrelated grocery list.\n",
+        encoding="utf-8",
+    )
+    hits = core._builtin_memory("deploy staging cluster rollback")
+    assert len(hits) == 12
+    assert hits[0].startswith("Best match:")
+    assert hits[1].startswith("Three hits:")
+    assert hits[2].startswith("First tie:")
+    assert hits[3].startswith("Entry 0:")
+    assert not any("Unrelated" in e for e in hits)
+
+
+def test_delegation_tool_contract_and_thread_control_toggle(home, core):
+    catalog = core.tool_catalog({**core.DEFAULT_SETTINGS, "thread_control": True})
+    names = [t["declaration"]["name"] for t in catalog]
+    decls = {t["declaration"]["name"]: t["declaration"] for t in catalog}
+
+    assert names.index("steer_hermes") == names.index("ask_hermes") + 1
+    assert decls["ask_hermes"]["parameters"]["required"] == ["request"]
+    assert "where" in decls["ask_hermes"]["parameters"]["properties"]
+    assert decls["steer_hermes"]["parameters"]["required"] == ["message"]
+    assert "delegation_id" in decls["steer_hermes"]["parameters"]["properties"]
+    assert decls["message_thread"]["parameters"]["required"] == ["message"]
+    assert "thread_id" in decls["message_thread"]["parameters"]["properties"]
+
+    off_catalog = core.tool_catalog({**core.DEFAULT_SETTINGS, "thread_control": False})
+    off_names = {t["declaration"]["name"] for t in off_catalog}
+    assert "steer_hermes" in off_names
+    assert "message_thread" not in off_names
+    assert "list_threads" not in off_names
 
 
 def test_system_checks_are_opt_in_and_fixed(home, core):
@@ -179,10 +223,13 @@ def test_session_can_drop_search_after_a_quota_close(home, core, monkeypatch):
 
 def test_voice_tries_before_it_says_no(home, core):
     text = core.build_system_instruction(core.load_settings(), persona="hermes", context={})
-    assert "unless Hermes has tried" in text
+    assert "unless you tried ask_hermes first" in text
     assert "still do the job" in text
-    assert "never drop the task" in text
-    assert "only if the update says so" in text
+    assert "if the update confirms it" in text
+    assert "first person" in text
+    assert "HER-meez" in text
+    assert "ask the user where" not in text.lower()
+    assert core._POLICY.count("[Hermes update]") == 1
 
 
 class _FakePhone:
@@ -286,11 +333,14 @@ def test_agent_is_named_after_the_profile(home, core):
     (core._home() / "profile.yaml").write_text("display_name: Reach\n", encoding="utf-8")
     settings = core.load_settings()
     text = core.build_system_instruction(settings, persona="hermes", context={})
-    assert "You are Reach" in text and "Your name is Reach" in text and "speak of that work as your own" in text and "[Hermes update]" in text
+    assert "You are Reach" in text and "Your name is Reach" in text
+    assert "Speak of all background work as your own" in text and "never call yourself Hermes" in text
+    assert "[Hermes update]" in text
     assert "HER-meez" not in text
     setup, _ = core.build_setup(settings, model="m", voice="Kore", persona="hermes", context={})
-    ask = next(d for d in setup["tools"][0]["functionDeclarations"] if d["name"] == "ask_hermes")
-    assert "Hand a request to Reach" in ask["description"]
+    decls = {d["name"]: d for d in setup["tools"][0]["functionDeclarations"]}
+    assert "Hand a request to Reach" in decls["ask_hermes"]["description"]
+    assert "Steer work Reach is running" in decls["steer_hermes"]["description"]
 
 
 def test_system_instruction_grounds_threads_target_and_active_task(home, core):

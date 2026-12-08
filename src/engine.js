@@ -25,6 +25,7 @@ const GL_OUTPUT_RATE = 24000
 const GL_CHUNK = 1024 // 64 ms of mic audio per frame
 const GL_MAX_TRANSCRIPT = 240
 const GL_MAX_ACTIVITY = 80
+const GL_MAX_DELEGATIONS = 20
 const GL_RESULT_CLIP = 1800
 const GL_RECONNECT_ATTEMPTS = 4
 const GL_TERMINAL_STATUSES = { complete: 1, completed: 1, error: 1, failed: 1, interrupted: 1, cancelled: 1, canceled: 1 }
@@ -37,22 +38,32 @@ function glNow() {
 // Gemini puts the human reason in the close frame. Quota and policy closes are final: retrying
 // only burns the next token, so they end the call with a next step instead of reconnecting.
 // Requests that would surface secrets. Hermes can read files, so this gate covers every route the
-// voice has to it (ask_hermes, message_thread, steer_subagent), not only run_readonly.
+// voice has to it (ask_hermes, steer_hermes, message_thread, steer_subagent), not only run_readonly.
 const GL_SECRET_FILE =
   /(?:^|[\s"'`(/~])\.env(?!\.(?:example|sample|template))(?:\.[\w-]+)?\b|\bdot[\s-]?env\b|\benv(?:ironment)?\s+file\b|\bauth\.json\b|\bid_(?:rsa|ed25519|ecdsa|dsa)\b|\.ssh\b|\.aws\/credentials\b|\.netrc\b|\.npmrc\b|\.pypirc\b|\/etc\/(?:shadow|sudoers|master\.passwd)\b|\bkeychain\b/i
-const GL_SECRET_VALUE =
-  /\b(?:api[\s_-]?keys?|(?:access|auth|bearer|session)[\s_-]?tokens?|secret[\s_-]?keys?|passwords?|private[\s_-]?keys?|credentials?)\b/i
-const GL_REVEAL =
+const GL_FILE_REVEAL =
   /\b(?:read|show|open|print|cat|display|dump|list|summari[sz]e|tell me|what(?:'s| is| are)|contents?|copy|send|e-?mail|upload|post|share|paste|reveal|look (?:at|in|inside|through)|check|inspect|give me|extract|fetch|grep|search|review)\b/i
+const GL_SECRET_DUMP = new RegExp(
+  '\\b(?:show|print|dump|read|give|extract|tell|send|e-?mail|upload|post|share|paste|reveal|cat|display|copy|echo|output|what(?:\'s| is| are))' +
+    '(?:\\s+(?:me|us|them|out|all))?' +
+    '(?:\\s+(?!about\\b|where\\b|why\\b|when\\b|how\\b|whether\\b|regarding\\b|docs?\\b|tests?\\b|prs?\\b)[\\w.-]+){0,4}\\s+' +
+    '(?:api[\\s_-]?keys?|(?:access|auth|bearer|session)[\\s_-]?tokens?|secret[\\s_-]?keys?|passwords?|private[\\s_-]?keys?|credentials?)\\b' +
+    '(?!\\s+(?:ttl|timeout|expir\\w*|lifetime|duration|reset|refresh|rotat\\w*|hash\\w*|validat\\w*|check\\w*|verif\\w*|flow|logic|code|test\\w*|pr\\b|pull\\s+request|issue|bug|error|doc\\w*|spec|handler|middleware|endpoint|policy|rules?|format|length|limit|schema|type|class|function|method|module|service|component|page|form|screen|dialog|modal|field|input|button|ui\\b|manager|store|provider|helper|util\\w*|are\\s+(?:validat|check|verif|hash|rotat|stor|generat|creat)))',
+  'i'
+)
 const GL_HOW_TO = /\bhow (?:do|to|can|should)\b/i
 
 function glSecretRequest(text) {
   const value = String(text || '')
-  if (!GL_REVEAL.test(value) || GL_HOW_TO.test(value)) {
+  if (GL_HOW_TO.test(value)) {
     return false
   }
 
-  return GL_SECRET_FILE.test(value) || GL_SECRET_VALUE.test(value)
+  if (GL_SECRET_FILE.test(value) && GL_FILE_REVEAL.test(value)) {
+    return true
+  }
+
+  return GL_SECRET_DUMP.test(value)
 }
 
 // The whole utterance must be the decision, so "approve... no, wait" is not a yes.
@@ -79,7 +90,11 @@ const GL_SECRET_REFUSAL = {
 const GL_FALLBACK_MODEL = 'gemini-2.5-flash-native-audio-latest'
 
 // Speech-to-text often mishears the name of the agent the whole call is about.
-function glFixName(text) {
+function glFixName(text, agentName = 'Hermes') {
+  if (agentName !== 'Hermes') {
+    return String(text || '')
+  }
+
   return String(text || '').replace(/\b(?:her ?m[ie]+s|h?armies|hermies|hermees|hermez|air ?mees)\b/gi, 'Hermes')
 }
 
@@ -99,7 +114,8 @@ function glCloseInfo(event) {
 }
 
 // "I'll ask Hermes", "let me check that", "I'm going to look it up": a spoken promise to act.
-const GL_PROMISE = /\b(?:i'?ll|i will|let me|i'?m going to|i am going to|i'?m gonna)\s+(?!know\b)(?:\w+\s+){0,4}?(?:ask|check|look|find|get|have|send|pass|hand|start|run|search|fetch|pull|see)\b/i
+const GL_PROMISE =
+  /\b(?:i'?ll|i will|let me|i'?m going to|i am going to|i'?m gonna)\s+(?!know\b|think\b|explain\b)(?:\w+\s+){0,4}?(?:ask(?!\s+you\b)|check(?!\s+(?:in\s+)?with\s+you\b|\s+later\b)|look|find|get(?!\s+back\s+to\s+you\b)|have(?!\s+to\b)|send|pass|hand|start|run|search|fetch|pull|see(?=\s+(?:if|what|whether)\b))\b/i
 
 function glPromisedAction(text) {
   return GL_PROMISE.test(String(text || ''))
@@ -555,7 +571,7 @@ function glCreateOrb() {
   const SCATTER = 0.1 // seconds of difference between its dots, so it moves as a loose group
   const LANDS = 2.4 // seconds until a symbol has opened
   let dots = []
-  let plan = { carry: 0, echo: 0, rim: 0, core: 0 }
+  let plan = { carry: 0, echo: 0, rim: 0, core: 0, small: false }
   let clock = 0
   let t = 0
   let sphereTurn = 0
@@ -577,7 +593,9 @@ function glCreateOrb() {
   let seat = 0 // the rider's place on the ring when the trip began; swaps mustn't move the ball
 
   function layout(small) {
-    plan = small ? { carry: 30, echo: 12, rim: 6, core: 60 } : { carry: 132, echo: 44, rim: 22, core: 520 }
+    plan = small
+      ? { carry: 30, echo: 12, rim: 6, core: 60, small: true }
+      : { carry: 132, echo: 44, rim: 22, core: 520, small: false }
     const count = plan.carry + (plan.echo + plan.rim) * NODES + plan.core
     carryCells = glSample('ring', plan.carry)
     dots = []
@@ -775,7 +793,7 @@ function glCreateOrb() {
   // animation frame's timestamp in ms, so the motion keeps the same pace on 60 and 120 Hz screens.
   function draw(g, w, s) {
     const small = w < 140
-    if (!dots.length || small !== (plan.blob === 6)) {
+    if (!dots.length || small !== plan.small) {
       layout(small)
     }
     const now = Number.isFinite(s.now) ? s.now / 1000 : clock + 1 / 60
@@ -953,7 +971,8 @@ function createGeminiLiveEngine(env) {
     startedAt: 0,
     transcript: [], // { id, role: 'user'|'assistant'|'system', text, ts, final }
     activity: [], // { id, name, label, status: 'running'|'done'|'error', detail, ts }
-    delegation: null, // { id, request, sessionId, threadTitle, status, lastTool, partial, result, startedAt, finishedAt }
+    delegation: null, // latest working delegation, or latest finished delegation, or null
+    delegations: [], // { id, request, sessionId, threadTitle, status, lastTool, partial, result, startedAt, finishedAt }
     threads: [], // normalized overview rows for UI & voice grounding
     threadsUpdatedAt: 0,
     targetThread: null // explicitly selected target thread { id, liveId, storedId, title, displayLabel, kind, status, working, profile, latest }
@@ -996,8 +1015,11 @@ function createGeminiLiveEngine(env) {
   const pendingNotices = []
   let noticeTimer = 0
   let pauseTimer = 0
-  let unsubscribeEvents = null
-  let pollTimer = 0
+  let userSpeakingTimer = 0
+  let endTimer = 0
+  let pendingGoAway = false
+  let goAwayTimer = 0
+  const trackers = new Map() // delegation.id → { approvalPoll, unsubscribe, pollTimer, seen, baselineCount }
   let seq = 0
   let pendingSwap = null // { persona, voice } — reconnect after the current answer
   let endAfterTurn = false
@@ -1037,9 +1059,88 @@ function createGeminiLiveEngine(env) {
       transcript: state.transcript.slice(),
       activity: state.activity.slice(),
       delegation: state.delegation ? { ...state.delegation } : null,
+      delegations: state.delegations.map(d => ({ ...d })),
       threads: state.threads.map(t => ({ ...t })),
       targetThread: state.targetThread ? { ...state.targetThread } : null
     }
+  }
+
+  function allDelegations() {
+    if (!state.delegation || state.delegations.includes(state.delegation)) {
+      return state.delegations
+    }
+
+    return [...state.delegations, state.delegation]
+  }
+
+  function workingDelegations() {
+    return allDelegations().filter(d => d && d.status === 'working')
+  }
+
+  function latestWorkingDelegation() {
+    const working = workingDelegations()
+
+    return working.length ? working[working.length - 1] : null
+  }
+
+  function findDelegation(id) {
+    if (!id) {
+      return null
+    }
+
+    return allDelegations().find(d => d && d.id === id) || null
+  }
+
+  function delegationWithApproval() {
+    if (state.delegation && state.delegation.approval) {
+      return state.delegation
+    }
+    const list = allDelegations()
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      if (list[i] && list[i].approval) {
+        return list[i]
+      }
+    }
+
+    return null
+  }
+
+  function syncPrimaryDelegation() {
+    if (!state.delegations.length) {
+      return
+    }
+    let working = null
+    for (let i = state.delegations.length - 1; i >= 0; i -= 1) {
+      if (state.delegations[i].status === 'working') {
+        working = state.delegations[i]
+        break
+      }
+    }
+    state.delegation = working || state.delegations[state.delegations.length - 1]
+  }
+
+  function addDelegation({ request, sessionId, threadTitle = '' }) {
+    const delegation = {
+      id: `d${(seq += 1)}`,
+      request,
+      initialRequest: request,
+      sessionId,
+      threadTitle: threadTitle || titleForSession(sessionId) || '',
+      status: 'working',
+      lastTool: '',
+      partial: '',
+      result: '',
+      startedAt: glNow(),
+      toolCount: 0
+    }
+    state.delegations.push(delegation)
+    if (state.delegations.length > GL_MAX_DELEGATIONS) {
+      state.delegations.splice(0, state.delegations.length - GL_MAX_DELEGATIONS)
+    }
+    syncPrimaryDelegation()
+    emit()
+
+    return delegation
   }
 
   function set(patch) {
@@ -1142,6 +1243,10 @@ function createGeminiLiveEngine(env) {
       if (!playing.size) {
         set({ modelSpeaking: false })
         scheduleNotices(450)
+        if (pendingGoAway && !turnOpen && !ending) {
+          clearPendingGoAway()
+          void reconnect('goAway')
+        }
       }
     }
     lastModelAudioAt = glNow()
@@ -1248,13 +1353,11 @@ function createGeminiLiveEngine(env) {
   // Tools for the orb, in the order they happened. A leading ! marks one the safety layers refused.
   const orbTools = []
   let voiceApproval = false
-  let approvalPoll = 0
   let approvalWait = 0
   let refusedAt = 0
 
   function visual() {
-    const d = state.delegation
-    const working = Boolean(d && d.status === 'working')
+    const working = workingDelegations().length > 0
     const active = state.phase === 'live' && (working || Date.now() - refusedAt < 5500)
     if (!active) {
       orbTools.length = 0 // the orb is a clean sphere again, ready for the next job
@@ -1524,12 +1627,55 @@ function createGeminiLiveEngine(env) {
       .join('\n')
   }
 
+  function clearPendingGoAway() {
+    pendingGoAway = false
+    if (goAwayTimer) {
+      window.clearTimeout(goAwayTimer)
+      goAwayTimer = 0
+    }
+  }
+
+  function clearUserSpeakingTimer() {
+    if (userSpeakingTimer) {
+      window.clearTimeout(userSpeakingTimer)
+      userSpeakingTimer = 0
+    }
+  }
+
+  function resetUserSpeakingTimer() {
+    clearUserSpeakingTimer()
+    userSpeakingTimer = window.setTimeout(() => {
+      userSpeakingTimer = 0
+      if (!state.userSpeaking) {
+        return
+      }
+      const sinceVoice = glNow() - lastUserVoiceAt
+      if (sinceVoice < 2500) {
+        userSpeakingTimer = window.setTimeout(() => {
+          userSpeakingTimer = 0
+          if (state.userSpeaking && glNow() - lastUserVoiceAt >= 2500) {
+            set({ userSpeaking: false })
+            scheduleNotices(200)
+          } else if (state.userSpeaking) {
+            resetUserSpeakingTimer()
+          }
+        }, Math.max(200, 2500 - sinceVoice))
+
+        return
+      }
+      set({ userSpeaking: false })
+      scheduleNotices(200)
+    }, 2500)
+  }
+
   async function reconnect(reason, swap) {
     if (reconnecting || ending) {
       return
     }
 
     reconnecting = true
+    clearPendingGoAway()
+    turnOpen = false
     set({ phase: 'reconnecting' })
     flushPlayback()
 
@@ -1551,6 +1697,7 @@ function createGeminiLiveEngine(env) {
 
           reconnectAttempts = 0
           set({ phase: 'live', error: '' })
+          scheduleNotices(350)
           addTranscript('system', swap ? `Switched to ${state.personaLabel} · ${state.voice}` : 'Reconnected', true)
           if (swap) {
             send({ realtimeInput: { text: '[System] The voice settings just changed. Say one short sentence in the new style to confirm.' } })
@@ -1578,8 +1725,22 @@ function createGeminiLiveEngine(env) {
     }
 
     if (frame.goAway) {
-      // The socket is about to rotate (~10 min lifetime). Resume on a fresh token now.
-      void reconnect('goAway')
+      // The socket is about to rotate (~10 min lifetime). If the model is mid-turn or playing
+      // audio, defer briefly until it finishes (with a 4 s safety ceiling).
+      if (turnOpen || playing.size > 0) {
+        if (!pendingGoAway) {
+          pendingGoAway = true
+          goAwayTimer = window.setTimeout(() => {
+            goAwayTimer = 0
+            if (pendingGoAway && !ending) {
+              pendingGoAway = false
+              void reconnect('goAway')
+            }
+          }, 4000)
+        }
+      } else {
+        void reconnect('goAway')
+      }
     }
 
     if (frame.toolCall && Array.isArray(frame.toolCall.functionCalls)) {
@@ -1608,15 +1769,17 @@ function createGeminiLiveEngine(env) {
 
     if (content.inputTranscription && content.inputTranscription.text) {
       sealTranscript('assistant')
-      addTranscript('user', glFixName(content.inputTranscription.text), false)
+      addTranscript('user', glFixName(content.inputTranscription.text, state.agentName), false)
       nudged = false
       set({ userSpeaking: true })
+      resetUserSpeakingTimer()
       listenForApproval()
     }
 
     if (content.modelTurn && Array.isArray(content.modelTurn.parts)) {
       turnOpen = true
       sealTranscript('user')
+      clearUserSpeakingTimer()
       if (state.userSpeaking) {
         set({ userSpeaking: false })
       }
@@ -1638,6 +1801,7 @@ function createGeminiLiveEngine(env) {
     if (content.turnComplete) {
       turnOpen = false
       sealTranscript('assistant')
+      clearUserSpeakingTimer()
       if (state.userSpeaking) {
         set({ userSpeaking: false })
       }
@@ -1655,6 +1819,13 @@ function createGeminiLiveEngine(env) {
         const swap = pendingSwap
         pendingSwap = null
         afterPlayback(() => void reconnect('swap', swap))
+      } else if (pendingGoAway) {
+        afterPlayback(() => {
+          if (pendingGoAway && !ending) {
+            clearPendingGoAway()
+            void reconnect('goAway')
+          }
+        })
       }
     }
   }
@@ -1667,7 +1838,7 @@ function createGeminiLiveEngine(env) {
     turnSpeech = ''
     turnTools = 0
 
-    const working = state.delegation && state.delegation.status === 'working'
+    const working = workingDelegations().length > 0
 
     // While Hermes is already on it, "I'll check on that" is about the running work, not a new job.
     if (nudged || tools > 0 || working || endAfterTurn || pendingSwap || !glPromisedAction(spoke)) {
@@ -1847,6 +2018,7 @@ function createGeminiLiveEngine(env) {
 
   const TOOL_LABELS = {
     ask_hermes: 'Asked Hermes',
+    steer_hermes: 'Steered Hermes',
     check_hermes: 'Checked progress',
     cancel_hermes: 'Stopped Hermes',
     list_threads: 'Listed threads',
@@ -2025,7 +2197,7 @@ function createGeminiLiveEngine(env) {
             emit()
           }
 
-          return { sessionId: liveId, viaComposer: false, threadTitle: known.displayLabel || known.title || '' }
+          return { sessionId: liveId, viaComposer: false, justResumed: true, threadTitle: known.displayLabel || known.title || '' }
         }
       }
 
@@ -2119,11 +2291,21 @@ function createGeminiLiveEngine(env) {
     return ''
   }
 
+  async function snapshotHistoryCount(sessionId, fresh) {
+    if (!sessionId || fresh) {
+      return 0
+    }
+
+    const history = await env.rpc('session.history', { session_id: sessionId }, 3000).catch(() => null)
+
+    return Array.isArray(history && history.messages) ? history.messages.length : 0
+  }
+
   // Approvals stay Hermes': this only surfaces a waiting request and passes on the user's answer.
   // The voice model has no tool for it. A button or, if voice_approval is on, the user's own words
   // answer it, matched here on the microphone transcript and never while the voice is speaking.
-  function syncApproval(pending) {
-    const d = state.delegation
+  function syncApproval(pending, delegation) {
+    const d = delegation || state.delegation
     if (!d || d.status !== 'working' || state.phase !== 'live') {
       return
     }
@@ -2160,8 +2342,8 @@ function createGeminiLiveEngine(env) {
     queueNotice(`[Hermes update] ${state.agentName} needs the user's approval before it can do this: ${action}. ${ask} ${how} You cannot approve it yourself.`)
   }
 
-  async function answerApproval(choice) {
-    const d = state.delegation
+  async function answerApproval(choice, delegationId) {
+    const d = delegationId ? findDelegation(delegationId) : delegationWithApproval()
     const asked = d && d.approval
     if (!asked) {
       return
@@ -2182,12 +2364,20 @@ function createGeminiLiveEngine(env) {
   // AirPods Approvals answered with a nod or shake and Hermes has already taken it: only update the
   // call and let the voice acknowledge it. This sends nothing to Hermes.
   function gestureAnswered(requestId, choice) {
-    const d = state.delegation
-    if (!d || !requestId) {
+    if (!requestId) {
       return
     }
-    const asked = [d.approval, d.lastApproval].find(a => a && a.id === requestId)
-    if (!asked || asked.settled) {
+    let d = null
+    let asked = null
+    for (const cand of allDelegations()) {
+      const hit = [cand.approval, cand.lastApproval].find(a => a && a.id === requestId)
+      if (hit) {
+        d = cand
+        asked = hit
+        break
+      }
+    }
+    if (!d || !asked || asked.settled) {
       return
     }
     asked.settled = true
@@ -2205,7 +2395,7 @@ function createGeminiLiveEngine(env) {
   // anything heard while it was speaking could be its own words coming back through the speakers.
   function listenForApproval() {
     clearTimeout(approvalWait)
-    const d = state.delegation
+    const d = delegationWithApproval()
     const asked = d && d.approval
     const index = state.transcript.length - 1
     const line = state.transcript[index]
@@ -2217,25 +2407,24 @@ function createGeminiLiveEngine(env) {
         return
       }
       if (GL_APPROVE.test(line.text)) {
-        void answerApproval('once')
+        void answerApproval('once', d.id)
       } else if (GL_DENY.test(line.text)) {
-        void answerApproval('deny')
+        void answerApproval('deny', d.id)
       }
     }, 600)
   }
 
-  function startTracking(delegation) {
-    stopTracking()
+  function startTracking(delegation, baselineCount = 0) {
+    stopTracking(delegation.id)
     const seen = { working: false }
-    approvalPoll = setInterval(() => {
+    const approvalPoll = setInterval(() => {
       env.rpc('approval.pending', { session_id: delegation.sessionId }, 5000)
-        .then(reply => syncApproval((reply && reply.approvals) || []))
+        .then(reply => syncApproval((reply && reply.approvals) || [], delegation))
         .catch(() => {})
     }, 2000)
 
-    unsubscribeEvents = env.onEvent(event => {
-      const d = state.delegation
-      if (!d || d.id !== delegation.id || !event || event.session_id !== d.sessionId) {
+    const unsubscribe = env.onEvent(event => {
+      if (delegation.status === 'done' || delegation.status === 'failed' || !event || event.session_id !== delegation.sessionId) {
         return
       }
 
@@ -2244,22 +2433,22 @@ function createGeminiLiveEngine(env) {
       switch (event.type) {
         case 'message.start':
           seen.working = true
-          d.status = 'working'
+          delegation.status = 'working'
           break
         case 'message.delta':
           seen.working = true
           if (typeof payload.text === 'string') {
-            d.partial = glClip((d.partial || '') + payload.text, 6000)
+            delegation.partial = glClip((delegation.partial || '') + payload.text, 6000)
           }
           break
         case 'tool.start':
           seen.working = true
-          d.lastTool = payload.name || d.lastTool
-          d.toolCount = (d.toolCount || 0) + 1
-          orbTools.push(d.lastTool)
+          delegation.lastTool = payload.name || delegation.lastTool
+          delegation.toolCount = (delegation.toolCount || 0) + 1
+          orbTools.push(delegation.lastTool)
           break
         case 'message.complete':
-          finishDelegation(d, payload)
+          finishDelegation(delegation, payload)
           return
         default:
           return
@@ -2270,66 +2459,91 @@ function createGeminiLiveEngine(env) {
 
     // Poll as the fallback: events can be missed across reconnects, and some transports
     // deliver only the focused session's stream.
-    pollTimer = window.setInterval(async () => {
-      const d = state.delegation
-      if (!d || d.id !== delegation.id || d.status === 'done' || d.status === 'failed') {
+    const pollTimer = window.setInterval(async () => {
+      if (delegation.status === 'done' || delegation.status === 'failed') {
         return
       }
 
       try {
         const live = await env.rpc('session.active_list', {}, 10000)
-        const row = ((live && live.sessions) || []).find(s => s.id === d.sessionId)
+        const row = ((live && live.sessions) || []).find(s => s.id === delegation.sessionId)
 
         if (row && GL_BUSY_STATUSES[row.status]) {
           seen.working = true
-          d.status = 'working'
+          delegation.status = 'working'
 
           return
         }
 
-        if ((row && row.status === 'idle' && seen.working) || glNow() - d.startedAt > 20000) {
-          const history = await env.rpc('session.history', { session_id: d.sessionId }, 15000)
+        if ((row && row.status === 'idle' && seen.working) || glNow() - delegation.startedAt > 20000) {
+          const history = await env.rpc('session.history', { session_id: delegation.sessionId }, 15000)
           const msgs = (history && history.messages) || []
-          const probe = glSquash(d.request).slice(0, 40)
+          const freshMsgs = msgs.slice(baselineCount)
+          const probe = glSquash(delegation.initialRequest || delegation.request).slice(0, 40)
           let anchor = -1
 
-          msgs.forEach((m, i) => {
+          freshMsgs.forEach((m, i) => {
             if (m.role === 'user' && glSquash(m.text).includes(probe)) {
               anchor = i
             }
           })
 
-          const reply = anchor < 0 ? null : msgs.slice(anchor + 1).filter(m => m.role === 'assistant' && glSquash(m.text)).pop()
+          const reply = anchor < 0 ? null : freshMsgs.slice(anchor + 1).filter(m => m.role === 'assistant' && glSquash(m.text)).pop()
 
           if (reply && (!row || row.status === 'idle')) {
-            finishDelegation(d, { text: reply.text, status: 'complete' })
+            finishDelegation(delegation, { text: reply.text, status: 'complete' })
           }
         }
       } catch (error) {
         log('debug', `delegation poll: ${error && error.message}`)
       }
     }, 3000)
+
+    trackers.set(delegation.id, { approvalPoll, unsubscribe, pollTimer, seen, baselineCount })
   }
 
   function dropApproval() {
-    if (state.delegation && state.delegation.approval) {
-      state.delegation.approval = null
+    let changed = false
+    for (const d of allDelegations()) {
+      if (d && d.approval) {
+        d.approval = null
+        changed = true
+      }
+    }
+    if (changed) {
       emit()
     }
   }
 
-  function stopTracking() {
-    clearInterval(approvalPoll)
-    clearTimeout(approvalWait)
-    if (unsubscribeEvents) {
-      unsubscribeEvents()
-      unsubscribeEvents = null
+  function stopTracking(delegationId) {
+    if (delegationId) {
+      const tr = trackers.get(delegationId)
+      if (!tr) {
+        return
+      }
+      clearInterval(tr.approvalPoll)
+      if (tr.unsubscribe) {
+        tr.unsubscribe()
+      }
+      if (tr.pollTimer) {
+        window.clearInterval(tr.pollTimer)
+      }
+      trackers.delete(delegationId)
+
+      return
     }
 
-    if (pollTimer) {
-      window.clearInterval(pollTimer)
-      pollTimer = 0
+    clearTimeout(approvalWait)
+    for (const tr of trackers.values()) {
+      clearInterval(tr.approvalPoll)
+      if (tr.unsubscribe) {
+        tr.unsubscribe()
+      }
+      if (tr.pollTimer) {
+        window.clearInterval(tr.pollTimer)
+      }
     }
+    trackers.clear()
   }
 
   function finishDelegation(d, payload) {
@@ -2344,20 +2558,22 @@ function createGeminiLiveEngine(env) {
     d.status = failed ? 'failed' : 'done'
     d.result = glClip(text, GL_RESULT_CLIP)
     d.finishedAt = glNow()
-    stopTracking()
+    d.approval = null
+    stopTracking(d.id)
+    syncPrimaryDelegation()
     emit()
 
     const what = glClip(d.request, 160)
     const whereTitle = d.threadTitle || titleForSession(d.sessionId)
-    const inThread = whereTitle ? ` in thread “${glClip(whereTitle, 60)}”` : ''
+    const threadNote = whereTitle ? ` (thread “${glClip(whereTitle, 60)}”)` : ''
     const outcome = interrupted
       ? `${state.agentName} stopped before finishing.`
       : failed
         ? `${state.agentName} hit a problem: ${glClip(payload.error || payload.failure_reason || text || 'unknown error', 400)}`
         : text
-          ? `${state.agentName} replied: ${d.result}`
+          ? d.result
           : `${state.agentName} finished without a written answer.`
-    queueNotice(`[Hermes update] About your request “${what}”${inThread}: ${outcome} Tell the user what that says, and only that. Say something was done only if it says so. If it asks a question, ask the user, then send their reply with ask_hermes, where last_task.`)
+    queueNotice(`[Hermes update]${threadNote} Finished “${what}”: ${outcome}`)
   }
 
   // ── client tools ─────────────────────────────────────────────────────────────────────────────
@@ -2863,19 +3079,6 @@ function createGeminiLiveEngine(env) {
 
       const previous = state.delegation
       const explicitRef = Boolean((args && args.thread_id) || (args && args.thread_ref))
-      if (previous && previous.status === 'working' && !explicitRef) {
-        // Never interrupt or pile on: a running job is only changed by a steer the user asked for.
-        return {
-          status: 'busy',
-          working_on: glClip(previous.request, 160),
-          thread_id: previous.sessionId || undefined,
-          thread_title: previous.threadTitle || titleForSession(previous.sessionId) || undefined,
-          note: routeOf('message_thread')
-            ? `Nothing was sent and the running job continues. If this changes that job, call message_thread with no thread_id. If it is separate, tell the user ${state.agentName} is busy and offer to do it next.`
-            : `Nothing was sent and the running job continues. Tell the user ${state.agentName} is busy and offer to do it next.`
-        }
-      }
-
       let resolvedThread = null
       if (explicitRef) {
         const lookup = await resolveThreadRef(args)
@@ -2890,7 +3093,30 @@ function createGeminiLiveEngine(env) {
         return { error: target.error }
       }
 
-      if (target.sessionId) {
+      const activeOnTarget = target.sessionId
+        ? workingDelegations().find(d => d.sessionId === target.sessionId)
+        : null
+      if (activeOnTarget) {
+        // Never interrupt or pile on: a running job is only changed by a steer the user asked for.
+        const steerHint = routeOf('steer_hermes')
+          ? 'steer_hermes'
+          : routeOf('message_thread')
+            ? 'message_thread with no thread_id'
+            : ''
+        return {
+          status: 'busy',
+          delegation_id: activeOnTarget.id,
+          working_on: glClip(activeOnTarget.request, 160),
+          thread_id: activeOnTarget.sessionId || undefined,
+          thread_title: activeOnTarget.threadTitle || titleForSession(activeOnTarget.sessionId) || undefined,
+          note: steerHint
+            ? `Nothing was sent and the running job continues. If this changes that job, call ${steerHint}. If it is separate, pass where: "new" or tell the user ${state.agentName} is busy.`
+            : `Nothing was sent and the running job continues. Tell the user ${state.agentName} is busy and offer to do it next.`
+        }
+      }
+
+      // A session this call just created or resumed has no other work; it may still report starting/resuming.
+      if (target.sessionId && !target.fresh && !target.justResumed) {
         const live = await env.rpc('session.active_list', {}, 10000).catch(() => null)
         const row = ((live && live.sessions) || []).find(s => s.id === target.sessionId)
 
@@ -2899,32 +3125,102 @@ function createGeminiLiveEngine(env) {
             status: 'busy',
             thread_id: target.sessionId,
             thread_title: (row && row.title) || target.threadTitle || titleForSession(target.sessionId) || undefined,
-            note: 'That chat is in the middle of other work. Ask the user whether to steer it with this request (message_thread mode steer), stop it first, or wait.'
+            note: 'That chat is in the middle of other work. Ask the user whether to steer it with this request (steer_hermes or message_thread mode steer), stop it first, or wait.'
           }
         }
       }
 
+      const baselineCount = await snapshotHistoryCount(target.sessionId, target.fresh)
       const sessionId = await submitToHermes(target.sessionId, request, target.viaComposer, target.fresh)
       const threadTitle = target.threadTitle || titleForSession(sessionId) || (target.fresh ? glClip(request, 64) : '')
-      const delegation = { id: `d${(seq += 1)}`, request, sessionId, threadTitle, status: 'working', lastTool: '', partial: '', result: '', startedAt: glNow(), toolCount: 0 }
-      set({ delegation })
+      const delegation = addDelegation({ request, sessionId, threadTitle })
 
       if (sessionId) {
-        startTracking(delegation)
+        startTracking(delegation, baselineCount)
       }
 
-      item.detail = glClip(threadTitle ? `${threadTitle} · ${request}` : request, 140)
+      if (item) {
+        item.detail = glClip(threadTitle ? `${threadTitle} · ${request}` : request, 140)
+      }
 
       return {
         status: 'started',
+        delegation_id: delegation.id,
         thread_id: sessionId || undefined,
         thread_title: threadTitle || undefined,
         note: `${state.agentName} is working on it in the background${threadTitle ? ` (thread “${threadTitle}”)` : ''}. Its result will arrive as a [Hermes update] message; keep talking with the user meanwhile.`
       }
     },
 
-    async check_hermes() {
-      const d = state.delegation
+    async steer_hermes(args, item) {
+      const message = glSquash(args.message)
+
+      if (!message) {
+        return { error: 'message is empty' }
+      }
+
+      if (glSecretRequest(message)) {
+        return GL_SECRET_REFUSAL
+      }
+
+      const id = args.delegation_id ? String(args.delegation_id) : ''
+      const target = id ? findDelegation(id) : (latestWorkingDelegation() || state.delegation)
+
+      if (!target || !target.sessionId) {
+        return {
+          error: id
+            ? `No delegation found with id ${id}.`
+            : `Nothing has been delegated to ${state.agentName} yet in this call.`
+        }
+      }
+
+      if (target.approval && GL_APPROVAL_WORDS.test(message)) {
+        return { status: 'not_sent', note: 'Messages cannot answer an approval. Nothing was sent. Tell the user to answer it themselves.' }
+      }
+
+      const live = await env.rpc('session.active_list', {}, 10000).catch(() => null)
+      const row = ((live && live.sessions) || []).find(s => s.id === target.sessionId)
+      const running = target.status === 'working' || (row ? Boolean(GL_BUSY_STATUSES[row.status]) : false)
+      const threadTitle = target.threadTitle || (row && row.title) || titleForSession(target.sessionId) || ''
+
+      if (running) {
+        const response = await env.rpc('session.steer', { session_id: target.sessionId, text: message }, 15000)
+        target.request = glClip(`${target.request} → ${message}`, 240)
+        emit()
+        if (item) {
+          item.detail = glClip(message, 140)
+        }
+
+        return {
+          delivered_as: 'steer',
+          status: response && response.status,
+          delegation_id: target.id,
+          ...(threadTitle ? { thread_id: target.sessionId, thread_title: threadTitle } : {})
+        }
+      }
+
+      const baselineCount = await snapshotHistoryCount(target.sessionId, false)
+      const sessionId = await submitToHermes(target.sessionId, message, false, false)
+      const delegation = addDelegation({ request: message, sessionId, threadTitle })
+
+      if (sessionId) {
+        startTracking(delegation, baselineCount)
+      }
+      if (item) {
+        item.detail = glClip(message, 140)
+      }
+
+      return {
+        delivered_as: 'follow_up',
+        status: 'started',
+        delegation_id: delegation.id,
+        ...(threadTitle ? { thread_id: sessionId, thread_title: threadTitle } : {})
+      }
+    },
+
+    async check_hermes(args) {
+      const id = args && args.delegation_id ? String(args.delegation_id) : ''
+      const d = id ? findDelegation(id) : state.delegation
       let workingThreads = []
       try {
         const refreshed = await refreshThreads({ scope: 'active' })
@@ -2957,7 +3253,10 @@ function createGeminiLiveEngine(env) {
         }
       }
 
+      const working = workingDelegations()
+
       return {
+        delegation_id: d.id,
         status: d.status,
         request: glClip(d.request, 200),
         thread_id: d.sessionId || undefined,
@@ -2968,12 +3267,17 @@ function createGeminiLiveEngine(env) {
         partial_answer: d.status === 'working' ? glClip(glPlain(d.partial), 600) : undefined,
         result: d.status !== 'working' ? d.result : undefined,
         target_thread: target,
-        working_threads: workingThreads
+        working_threads: workingThreads,
+        active_delegations:
+          working.length > 1
+            ? working.map(w => ({ delegation_id: w.id, request: glClip(w.request, 100), current_tool: w.lastTool || null }))
+            : undefined
       }
     },
 
-    async cancel_hermes() {
-      const d = state.delegation
+    async cancel_hermes(args) {
+      const id = args && args.delegation_id ? String(args.delegation_id) : ''
+      const d = id ? findDelegation(id) : latestWorkingDelegation()
       if (!d || d.status !== 'working') {
         return { status: 'nothing to cancel' }
       }
@@ -2981,10 +3285,13 @@ function createGeminiLiveEngine(env) {
       const response = await env.rpc('session.interrupt', { session_id: d.sessionId }, 10000)
       d.status = 'failed'
       d.result = 'Stopped by the user.'
-      stopTracking()
+      d.finishedAt = glNow()
+      d.approval = null
+      stopTracking(d.id)
+      syncPrimaryDelegation()
       emit()
 
-      return { status: response && response.interrupted === false ? 'was not running' : 'stopped' }
+      return { status: response && response.interrupted === false ? 'was not running' : 'stopped', delegation_id: d.id }
     },
 
     list_threads: listThreads,
@@ -3027,22 +3334,20 @@ function createGeminiLiveEngine(env) {
 
     read_thread: readThread,
 
-    async message_thread(args) {
+    async message_thread(args, item) {
       const message = glSquash(args.message)
 
       if (glSecretRequest(message)) {
         return GL_SECRET_REFUSAL
       }
 
-      if (state.delegation && state.delegation.approval && GL_APPROVAL_WORDS.test(message)) {
-        return { status: 'not_sent', note: 'Messages cannot answer an approval. Nothing was sent. Tell the user to answer it themselves.' }
-      }
-
-      const job = state.delegation && state.delegation.status === 'working' ? state.delegation : null
+      const mode = args.mode || 'auto'
       const hasExplicit = Boolean((args && args.thread_id) || (args && args.thread_ref))
+      const job = latestWorkingDelegation()
       let sessionId = ''
       let threadIdOut = ''
       let threadTitle = ''
+      let followUpImplicit = false
 
       if (hasExplicit) {
         const lookup = await resolveThreadRef(args)
@@ -3052,59 +3357,86 @@ function createGeminiLiveEngine(env) {
         threadIdOut = lookup.thread.id
         threadTitle = lookup.thread.displayLabel || lookup.thread.title || ''
         sessionId = await liveIdFor(lookup.thread.id)
-      } else if (job) {
-        // Guard against ambiguity if the user explicitly pinned a DIFFERENT target thread while a call job is running.
-        const pinned = state.targetThread
-        const pinnedLive = pinned ? pinned.liveId || pinned.id : ''
-        if (pinned && pinnedLive && pinnedLive !== job.sessionId && pinned.storedId !== job.sessionId) {
-          return {
-            status: 'needs_clarification',
-            ambiguous: true,
-            candidates: [
-              {
-                thread_id: job.sessionId,
-                title: job.threadTitle || titleForSession(job.sessionId) || 'Current task',
-                status: 'working',
-                working: true,
-                role: 'running call task',
-                latest: glClip(job.request, 120)
-              },
-              {
-                thread_id: pinned.id,
-                title: pinned.displayLabel || pinned.title,
-                status: pinned.status,
-                working: Boolean(pinned.working),
-                role: 'selected target thread',
-                latest: glClip(pinned.latest || '', 120)
-              }
-            ],
-            note: 'A task is running in one thread while another thread is selected as your target. Do not guess: ask the user which thread they want to message.'
-          }
+      } else {
+        const targetDelegation = job || state.delegation
+        const approvalHolder = (targetDelegation && targetDelegation.approval) ? targetDelegation : delegationWithApproval()
+        if (approvalHolder && approvalHolder.approval && GL_APPROVAL_WORDS.test(message)) {
+          return { status: 'not_sent', note: 'Messages cannot answer an approval. Nothing was sent. Tell the user to answer it themselves.' }
         }
-        sessionId = job.sessionId
-        threadIdOut = job.sessionId
-        threadTitle = job.threadTitle || titleForSession(job.sessionId) || ''
-      } else if (state.targetThread) {
-        threadIdOut = state.targetThread.id
-        threadTitle = state.targetThread.displayLabel || state.targetThread.title || ''
-        sessionId = await liveIdFor(state.targetThread.id)
+
+        if (job) {
+          // Guard against ambiguity if the user explicitly pinned a DIFFERENT target thread while a call job is running.
+          const pinned = state.targetThread
+          const pinnedLive = pinned ? pinned.liveId || pinned.id : ''
+          if (pinned && pinnedLive && pinnedLive !== job.sessionId && pinned.storedId !== job.sessionId) {
+            return {
+              status: 'needs_clarification',
+              ambiguous: true,
+              candidates: [
+                {
+                  thread_id: job.sessionId,
+                  title: job.threadTitle || titleForSession(job.sessionId) || 'Current task',
+                  status: 'working',
+                  working: true,
+                  role: 'running call task',
+                  latest: glClip(job.request, 120)
+                },
+                {
+                  thread_id: pinned.id,
+                  title: pinned.displayLabel || pinned.title,
+                  status: pinned.status,
+                  working: Boolean(pinned.working),
+                  role: 'selected target thread',
+                  latest: glClip(pinned.latest || '', 120)
+                }
+              ],
+              note: 'A task is running in one thread while another thread is selected as your target. Do not guess: ask the user which thread they want to message.'
+            }
+          }
+          sessionId = job.sessionId
+          threadIdOut = job.sessionId
+          threadTitle = job.threadTitle || titleForSession(job.sessionId) || ''
+        } else if (state.targetThread) {
+          threadIdOut = state.targetThread.id
+          threadTitle = state.targetThread.displayLabel || state.targetThread.title || ''
+          sessionId = await liveIdFor(state.targetThread.id)
+        } else if (state.delegation && state.delegation.sessionId) {
+          sessionId = state.delegation.sessionId
+          threadIdOut = state.delegation.sessionId
+          threadTitle = state.delegation.threadTitle || titleForSession(state.delegation.sessionId) || ''
+          followUpImplicit = true
+        }
       }
 
       if (!sessionId) {
-        return { error: hasExplicit ? 'That thread is not running in this app, so it cannot be messaged from here.' : 'Nothing was sent, because Hermes is not working on anything for this call. For a follow-up to its last answer, call ask_hermes with where last_task.' }
+        return {
+          error: hasExplicit
+            ? 'That thread is not running in this app, so it cannot be messaged from here.'
+            : `Nothing was sent, because nothing has been delegated to ${state.agentName} yet in this call.`
+        }
       }
+
+      const approvalOnSession = allDelegations().find(d => d && d.sessionId === sessionId && d.approval)
+      if (approvalOnSession && GL_APPROVAL_WORDS.test(message)) {
+        return { status: 'not_sent', note: 'Messages cannot answer an approval. Nothing was sent. Tell the user to answer it themselves.' }
+      }
+
       if (!message) {
         return { error: 'message is empty' }
       }
 
       const live = await env.rpc('session.active_list', {}, 10000).catch(() => null)
       const row = ((live && live.sessions) || []).find(s => s.id === sessionId)
-      const running = row ? Boolean(GL_BUSY_STATUSES[row.status]) : false
-      const mode = args.mode || 'auto'
+      const activeDelegation = workingDelegations().find(d => d.sessionId === sessionId)
+      const running = Boolean(activeDelegation) || (row ? Boolean(GL_BUSY_STATUSES[row.status]) : false)
       const resolvedTitle = threadTitle || (row && row.title) || titleForSession(sessionId) || ''
 
       if ((mode === 'steer' || mode === 'auto') && running) {
         const response = await env.rpc('session.steer', { session_id: sessionId, text: message }, 15000)
+        if (activeDelegation) {
+          activeDelegation.request = glClip(`${activeDelegation.request} → ${message}`, 240)
+          emit()
+        }
 
         return {
           delivered_as: 'steer',
@@ -3117,10 +3449,20 @@ function createGeminiLiveEngine(env) {
         return { error: 'That thread is idle, so there is no running turn to steer. Use new_turn instead.' }
       }
 
-      await env.rpc('prompt.submit', { session_id: sessionId, text: message }, 30000)
+      const baselineCount = await snapshotHistoryCount(sessionId, false)
+      if (followUpImplicit) {
+        await submitToHermes(sessionId, message, false, false)
+      } else {
+        await env.rpc('prompt.submit', { session_id: sessionId, text: message }, 30000)
+      }
+      const delegation = addDelegation({ request: message, sessionId, threadTitle: resolvedTitle })
+      startTracking(delegation, baselineCount)
+      if (item) {
+        item.detail = glClip(resolvedTitle ? `${resolvedTitle} · ${message}` : message, 140)
+      }
 
       return {
-        delivered_as: 'new_turn',
+        delivered_as: followUpImplicit ? 'follow_up' : 'new_turn',
         status: 'started',
         ...(resolvedTitle ? { thread_id: threadIdOut || sessionId, thread_title: resolvedTitle } : {})
       }
@@ -3221,7 +3563,11 @@ function createGeminiLiveEngine(env) {
     async end_call() {
       endAfterTurn = true
       endRequestedAt = glNow()
-      window.setTimeout(() => {
+      if (endTimer) {
+        window.clearTimeout(endTimer)
+      }
+      endTimer = window.setTimeout(() => {
+        endTimer = 0
         if (endAfterTurn) {
           void stop('goodbye')
         }
@@ -3295,6 +3641,14 @@ function createGeminiLiveEngine(env) {
       window.clearTimeout(pauseTimer)
       pauseTimer = 0
     }
+
+    if (endTimer) {
+      window.clearTimeout(endTimer)
+      endTimer = 0
+    }
+
+    clearUserSpeakingTimer()
+    clearPendingGoAway()
   }
 
   async function start(options) {
@@ -3311,6 +3665,16 @@ function createGeminiLiveEngine(env) {
     goodbyeNudged = false
     quotaStep = 0
     noSearch = false
+    turnOpen = false
+    turnSpeech = ''
+    turnTools = 0
+    nudged = false
+    clearUserSpeakingTimer()
+    clearPendingGoAway()
+    if (endTimer) {
+      window.clearTimeout(endTimer)
+      endTimer = 0
+    }
     pendingNotices.length = 0
     set({
       phase: 'connecting',
@@ -3321,6 +3685,7 @@ function createGeminiLiveEngine(env) {
       transcript: [],
       activity: [],
       delegation: null,
+      delegations: [],
       model: (options && options.model) || '',
       voice: (options && options.voice) || '',
       persona: (options && options.persona) || ''
@@ -3496,7 +3861,7 @@ function createGeminiLiveEngine(env) {
     snapshot,
     levels,
     visual,
-    cancelHermes: () => CLIENT_TOOLS.cancel_hermes(),
+    cancelHermes: delegationId => CLIENT_TOOLS.cancel_hermes(delegationId ? { delegation_id: delegationId } : {}),
     answerApproval,
     gestureAnswered,
     refreshThreads,

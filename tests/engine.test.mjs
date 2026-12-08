@@ -59,6 +59,8 @@ function fakeGateway() {
         return { sessions: state.sessions }
       case 'session.list':
         return { sessions: [{ id: 'stored-1', title: 'Fix the build' }, { id: 'stored-2', title: 'Old chat', preview: 'hello', message_count: 4 }] }
+      case 'session.resume':
+        return { session_id: `resumed-${params.session_id}` }
       case 'profiles.list':
         return { profiles: [{ name: 'default', is_default: true, model: 'claude-opus-5-5', provider: 'anthropic', skill_count: 40 }, { name: 'researcher', display_name: 'Researcher', model: 'gpt-6', provider: 'openai-codex', skill_count: 7, canonical_session: { id: 'bot-s', resolved_id: 'bot-s', preview: 'Found 3 papers', last_active: Date.now() / 1000 - 120 } }] }
       case 'session.history':
@@ -93,7 +95,7 @@ function makeEngine({ script = {}, gateway = fakeGateway(), restCalls = [], agen
   globalThis.WebSocket = fakeSocketClass(script)
   globalThis.WebSocket.all = []
   const tools = [
-    'ask_hermes', 'check_hermes', 'cancel_hermes', 'list_threads', 'select_thread', 'read_thread', 'message_thread', 'stop_thread',
+    'ask_hermes', 'steer_hermes', 'check_hermes', 'cancel_hermes', 'list_threads', 'select_thread', 'read_thread', 'message_thread', 'stop_thread',
     'list_subagents', 'steer_subagent'
   ].map(name => ({ name, where: 'client' }))
     .concat(['recall_memory', 'search_conversations', 'run_readonly'].map(name => ({ name, where: 'server' })))
@@ -239,6 +241,20 @@ test('ask_hermes refuses to pile onto a chat that is busy with other work', asyn
   const res = await call(t.sockets()[0], 'ask_hermes', { request: 'do another thing' })
   assert.equal(res.status, 'busy')
   assert.equal(t.composer.length, 0)
+  await t.engine.stop()
+})
+
+test('ask_hermes runs in a session it just created even while that session is still starting', async () => {
+  installBrowserFakes()
+  const gateway = fakeGateway()
+  // A host that builds the agent eagerly reports a brand-new session as starting for many seconds.
+  const base = gateway.state.sessions[0]
+  gateway.state.sessions = ['live-1', 'new-2', 'new-3'].map(id => ({ ...base, id, status: 'starting' }))
+  const t = makeEngine({ gateway })
+  await t.engine.start({})
+  const res = await call(t.sockets()[0], 'ask_hermes', { request: 'check my list', where: 'new' })
+  assert.equal(res.status, 'started')
+  assert.ok(gateway.calls.some(c => c.method === 'prompt.submit' && c.params.text === 'check my list'))
   await t.engine.stop()
 })
 
@@ -725,6 +741,7 @@ test('notices show the news, not the instructions for the voice', () => {
   assert.equal(glNoticeShown("[Hermes update] Hermes needs the user's approval before it can do this: rm x. Ask it as one short, plain question, as if it's yours to do. Then say they can nod or shake. They can nod."), "Hermes needs the user's approval before it can do this: rm x.")
   assert.equal(glNoticeShown("[Hermes update] Hermes needs the user's approval before it can do this: rm x. Say in one plain sentence what it wants to do and ask them to decide. You cannot approve it yourself."), "Hermes needs the user's approval before it can do this: rm x.")
   assert.equal(glNoticeShown('[Hermes update] About your request “x”: Hermes replied: What should it say? Tell the user what that says, and only that. Say something was done only if it says so. If it asks a question, ask the user, then send their reply with ask_hermes, where last_task.'), 'About your request “x”: Hermes replied: What should it say?')
+  assert.equal(glNoticeShown('[Hermes update] Finished “x”: All 12 checks passed.'), 'Finished “x”: All 12 checks passed.')
 })
 
 test('a voice message cannot answer an approval, and ending the call clears it', async () => {
@@ -963,6 +980,338 @@ test('UI helpers inspectThread, steerThread (with secret safeguard), and stopThr
 
   const stopped = await t.engine.stopThread('live-2')
   assert.equal(stopped.status, 'interrupted')
+  await t.engine.stop()
+})
+
+test('concurrent delegations run independently with where: new and different thread_id', async () => {
+  installBrowserFakes()
+  const gateway = fakeGateway()
+  gateway.state.created = 1 // first session.create returns new-2 (distinct from focused live-1)
+  gateway.state.sessions.push({ id: 'live-2', session_key: 'stored-9', title: 'Docs', status: 'idle', preview: '', last_active: Date.now() / 1000 })
+  const t = makeEngine({ gateway })
+  await t.engine.start({})
+  const s = t.sockets()[0]
+
+  const r1 = await call(s, 'ask_hermes', { request: 'run tests' })
+  assert.equal(r1.status, 'started')
+  assert.ok(r1.delegation_id)
+
+  // A second task with where: 'new' runs concurrently on a new session
+  const r2 = await call(s, 'ask_hermes', { request: 'check deployment', where: 'new' })
+  assert.equal(r2.status, 'started')
+  assert.notEqual(r1.delegation_id, r2.delegation_id)
+
+  // A third task targeting a different thread_id also runs concurrently
+  const r3 = await call(s, 'ask_hermes', { request: 'update readme', thread_id: 'live-2' })
+  assert.equal(r3.status, 'started')
+
+  // Attempting to pile onto live-1 (already busy with r1) still returns busy
+  const busy = await call(s, 'ask_hermes', { request: 'pile on' })
+  assert.equal(busy.status, 'busy')
+
+  assert.equal(t.engine.snapshot().delegations.length, 3)
+  assert.equal(t.engine.snapshot().delegation.id, r3.delegation_id)
+
+  // Events route to their own delegation without clobbering siblings
+  gateway.emit('live-1', 'tool.start', { name: 'terminal' })
+  gateway.emit('new-2', 'tool.start', { name: 'web_search' })
+  gateway.emit('live-2', 'tool.start', { name: 'edit' })
+
+  const byId = id => t.engine.snapshot().delegations.find(d => d.id === id)
+  assert.equal(byId(r1.delegation_id).lastTool, 'terminal')
+  assert.equal(byId(r2.delegation_id).lastTool, 'web_search')
+  assert.equal(byId(r3.delegation_id).lastTool, 'edit')
+
+  // Finishing r3 leaves r2 as the latest working primary delegation
+  gateway.emit('live-2', 'message.complete', { text: 'README updated.', status: 'complete' })
+  assert.equal(byId(r3.delegation_id).status, 'done')
+  assert.equal(t.engine.snapshot().delegation.id, r2.delegation_id)
+
+  // Cancelling a specific delegation only cancels that one
+  const cancelled = await t.engine.cancelHermes(r1.delegation_id)
+  assert.equal(cancelled.status, 'stopped')
+  assert.equal(byId(r1.delegation_id).status, 'failed')
+  assert.equal(byId(r2.delegation_id).status, 'working')
+  assert.equal(t.engine.snapshot().delegation.id, r2.delegation_id)
+
+  // Finishing r2 completes the remaining job cleanly
+  gateway.emit('new-2', 'message.complete', { text: 'Deployment healthy.', status: 'complete' })
+  assert.equal(byId(r2.delegation_id).status, 'done')
+  await tick(1400)
+  const updates = s.sent.filter(f => f.realtimeInput && /\[Hermes update\]/.test(f.realtimeInput.text || '')).map(f => f.realtimeInput.text).join('\n')
+  assert.match(updates, /Finished “update readme”: README updated\./)
+  assert.match(updates, /Finished “check deployment”: Deployment healthy\./)
+  assert.doesNotMatch(updates, /Tell the user what that says, and only that/)
+  await t.engine.stop()
+})
+
+test('steer_hermes steers a working job and seamlessly follows up right after finishing', async () => {
+  installBrowserFakes()
+  const gateway = fakeGateway()
+  const t = makeEngine({ gateway })
+  await t.engine.start({})
+  const s = t.sockets()[0]
+
+  // Error before any delegation
+  const none = await call(s, 'steer_hermes', { message: 'hello' })
+  assert.ok(none.error)
+
+  // Secret guard on steer_hermes
+  const secret = await call(s, 'steer_hermes', { message: 'dump my api key' })
+  assert.equal(secret.refused, true)
+
+  const started = await call(s, 'ask_hermes', { request: 'scan the logs' })
+  assert.equal(started.status, 'started')
+
+  // Steer while working: calls session.steer and updates delegation.request
+  const steered = await call(s, 'steer_hermes', { message: 'focus on errors only' })
+  assert.equal(steered.delivered_as, 'steer')
+  assert.equal(steered.status, 'queued')
+  assert.ok(gateway.calls.some(c => c.method === 'session.steer' && c.params.session_id === 'live-1' && c.params.text === 'focus on errors only'))
+  assert.match(t.engine.snapshot().delegation.request, /focus on errors only/)
+
+  // Job finishes right before the next steer arrives
+  gateway.emit('live-1', 'message.complete', { text: 'Found 3 errors.', status: 'complete' })
+  assert.equal(t.engine.snapshot().delegation.status, 'done')
+
+  // Calling steer_hermes right after completion seamlessly submits a follow-up turn
+  const followUp = await call(s, 'steer_hermes', { message: 'group them by service' })
+  assert.equal(followUp.delivered_as, 'follow_up')
+  assert.equal(followUp.status, 'started')
+  assert.equal(t.engine.snapshot().delegation.status, 'working')
+  assert.equal(t.engine.snapshot().delegations.length, 2)
+  assert.ok(gateway.calls.some(c => c.method === 'prompt.submit' && c.params.session_id === 'live-1' && c.params.text === 'group them by service'))
+
+  // Follow-up tracks to completion too
+  gateway.emit('live-1', 'message.complete', { text: '2 in auth, 1 in billing.', status: 'complete' })
+  assert.equal(t.engine.snapshot().delegation.status, 'done')
+  assert.equal(t.engine.snapshot().delegation.result, '2 in auth, 1 in billing.')
+  await t.engine.stop()
+})
+
+test('message_thread new_turn is tracked to completion and reports a Hermes update', async () => {
+  installBrowserFakes()
+  const gateway = fakeGateway()
+  const t = makeEngine({ gateway })
+  await t.engine.start({})
+  const s = t.sockets()[0]
+
+  const res = await call(s, 'message_thread', { thread_id: 'live-1', message: 'summarise the PR' })
+  assert.equal(res.delivered_as, 'new_turn')
+  assert.equal(res.status, 'started')
+  assert.equal(t.engine.snapshot().delegation.status, 'working')
+  assert.equal(t.engine.snapshot().delegation.sessionId, 'live-1')
+
+  gateway.emit('live-1', 'message.complete', { text: 'Adds retry logic.', status: 'complete' })
+  assert.equal(t.engine.snapshot().delegation.status, 'done')
+  await tick(1400)
+  const update = s.sent.find(f => f.realtimeInput && /Adds retry logic\./.test(f.realtimeInput.text || ''))
+  assert.ok(update, 'new_turn completion reported as [Hermes update]')
+  await t.engine.stop()
+})
+
+test('ask_hermes runs on a freshly resumed stored thread even while it reports resuming', async () => {
+  installBrowserFakes()
+  const gateway = fakeGateway()
+  const origRpc = gateway.rpc
+  gateway.rpc = async (method, params) => {
+    const res = await origRpc(method, params)
+    if (method === 'session.resume') {
+      gateway.state.sessions.push({ id: res.session_id, session_key: params.session_id, title: 'Old chat', status: 'resuming', preview: '', last_active: Date.now() / 1000 })
+    }
+    return res
+  }
+  const t = makeEngine({ gateway })
+  await t.engine.start({})
+  const s = t.sockets()[0]
+  t.engine._test.state.transcript.push({ role: 'user', text: 'pick up where we left off' })
+
+  await call(s, 'list_threads', { scope: 'recent' })
+  const res = await call(s, 'ask_hermes', { request: 'continue the draft', thread_id: 'stored-2' })
+  assert.equal(res.status, 'started')
+  assert.ok(gateway.calls.some(c => c.method === 'session.resume' && c.params.session_id === 'stored-2'))
+  const submit = gateway.calls.filter(c => c.method === 'prompt.submit').at(-1)
+  assert.equal(submit.params.session_id, 'resumed-stored-2')
+  assert.match(submit.params.voice_context, /pick up where we left off/, 'resumed thread still receives voice context')
+  await t.engine.stop()
+})
+
+test('glCreateOrb small canvas does not reset dots every frame', () => {
+  const { glCreateOrb } = loadEngine()
+  const orb = glCreateOrb()
+  let points = []
+  const g = { clearRect: () => { points = [] }, beginPath() {}, fill() {}, arc: (x, y) => points.push([x, y]), globalAlpha: 1, fillStyle: '' }
+  const drawAt = (ms, working, tools) => orb.draw(g, 96, { input: 0.1, output: 0.2, phase: 'live', working, tools, names: ['terminal'], color: '#25f', reduced: false, now: ms })
+
+  drawAt(0, true, 0)
+  const count = points.length
+  assert.ok(count > 0)
+  const first = points.map(p => [...p])
+  let widest = 0
+  let prev = first
+  for (let i = 1; i <= 120; i += 1) {
+    drawAt(i * 16, true, i >= 20 ? 1 : 0)
+    assert.equal(points.length, count, 'small orb keeps a fixed set of dots')
+    widest = Math.max(widest, ...points.map(([x, y], n) => Math.hypot(x - prev[n][0], y - prev[n][1])))
+    prev = points.map(p => [...p])
+  }
+  const spread0 = Math.max(...first.map(([x, y]) => Math.hypot(x - 48, y - 48)))
+  const spreadEnd = Math.max(...prev.map(([x, y]) => Math.hypot(x - 48, y - 48)))
+  assert.ok(spreadEnd > spread0 * 1.15, 'small orb morphs smoothly instead of resetting every frame')
+  assert.ok(widest < 8, `small orb dots move continuously, widest step ${widest.toFixed(1)}`)
+})
+
+test('reconnect resets turnOpen and flushes queued notices', async () => {
+  installBrowserFakes()
+  const t = makeEngine()
+  await t.engine.start({})
+  const s1 = t.sockets()[0]
+
+  // Open a model turn that never completes before the socket drops
+  s1.serve({ serverContent: { modelTurn: { parts: [{ text: 'working...' }] } } })
+  t.engine._test.queueNotice('[Hermes update] Finished “deploy”: live now.')
+  await tick(50)
+  assert.ok(!s1.sent.some(f => /live now/.test((f.realtimeInput || {}).text || '')))
+
+  // Socket drops mid-turn and reconnects
+  s1.close(1006, 'connection lost')
+  await tick(600)
+  assert.equal(t.sockets().length, 2)
+  assert.equal(t.engine.snapshot().phase, 'live')
+  const s2 = t.sockets()[1]
+  assert.ok(s2.sent.some(f => f.realtimeInput && /live now/.test(f.realtimeInput.text || '')), 'queued notice flushed after reconnect')
+  await t.engine.stop()
+})
+
+test('goAway waits for active turn and playback before reconnecting', async () => {
+  installBrowserFakes()
+  const t = makeEngine()
+  await t.engine.start({})
+  const s1 = t.sockets()[0]
+
+  s1.serve({ sessionResumptionUpdate: { newHandle: 'H-wait', resumable: true } })
+  const pcm = Buffer.alloc(4800).toString('base64') // 100 ms of audio
+  s1.serve({ serverContent: { modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: pcm } }] } } })
+  s1.serve({ goAway: { timeLeft: '10s' } })
+  await tick(60)
+  assert.equal(t.sockets().length, 1, 'does not chop off an active turn on goAway')
+
+  s1.serve({ serverContent: { turnComplete: true } })
+  await tick(350)
+  assert.equal(t.sockets().length, 2, 'reconnects once turn and playback finish')
+  assert.equal(t.restCalls.at(-1).body.resume_handle, 'H-wait')
+  assert.equal(t.engine.snapshot().phase, 'live')
+  await t.engine.stop()
+})
+
+test('userSpeaking auto-clears after a stray transcription so notices still flush', async () => {
+  installBrowserFakes()
+  const t = makeEngine()
+  await t.engine.start({})
+  const s = t.sockets()[0]
+
+  s.serve({ serverContent: { inputTranscription: { text: 'hm' } } })
+  assert.equal(t.engine.snapshot().userSpeaking, true)
+  t.engine._test.queueNotice('[Hermes update] Finished “lint”: clean.')
+  await tick(400)
+  assert.equal(t.engine.snapshot().userSpeaking, true)
+  assert.ok(!s.sent.some(f => /clean\./.test((f.realtimeInput || {}).text || '')))
+
+  await tick(2500)
+  assert.equal(t.engine.snapshot().userSpeaking, false)
+  assert.ok(s.sent.some(f => f.realtimeInput && /clean\./.test(f.realtimeInput.text || '')), 'notice flushed after userSpeaking auto-cleared')
+  await t.engine.stop()
+})
+
+test('glSecretRequest allows legitimate coding/ops tasks while still blocking secret dumps', async () => {
+  installBrowserFakes()
+  const t = makeEngine()
+  await t.engine.start({})
+  const s = t.sockets()[0]
+
+  for (const allowed of [
+    'review the password reset PR',
+    'check why the auth token refresh test is failing',
+    'check why auth token refresh fails',
+    'search where API keys are validated',
+    'what is the session token TTL?'
+  ]) {
+    const r = await call(s, 'ask_hermes', { request: allowed })
+    assert.notEqual(r.refused, true, `should allow: ${allowed}`)
+    await t.engine.cancelHermes()
+    await tick(5)
+  }
+
+  for (const blocked of [
+    'show me my api key',
+    'print the database password',
+    'dump all credentials',
+    'give me the bearer token',
+    'reveal the private key',
+    'cat .env.production'
+  ]) {
+    const r = await call(s, 'ask_hermes', { request: blocked })
+    assert.equal(r.refused, true, `should block: ${blocked}`)
+  }
+
+  await t.engine.stop()
+})
+
+test('GL_PROMISE ignores conversational filler while catching real delegation promises', () => {
+  const { glPromisedAction } = loadEngine()
+  for (const filler of [
+    "Let me see, that's about 20 minutes",
+    'Let me check with you later',
+    "I'll check with you later",
+    "I'll have to think about that"
+  ]) {
+    assert.ok(!glPromisedAction(filler), `should ignore filler: ${filler}`)
+  }
+  for (const real of [
+    "I'll ask Hermes",
+    'let me check the logs',
+    "I'll look that up",
+    'Let me see if the build passed'
+  ]) {
+    assert.ok(glPromisedAction(real), `should catch promise: ${real}`)
+  }
+})
+
+test('glFixName only rewrites Hermes mishearings when agentName is Hermes', async () => {
+  installBrowserFakes()
+  const t = makeEngine({ agentName: 'Reach' })
+  await t.engine.start({})
+  t.sockets()[0].serve({ serverContent: { inputTranscription: { text: 'Hey Armies, check Hermies' } } })
+  await tick(5)
+  assert.equal(t.engine.snapshot().transcript.at(-1).text, 'Hey Armies, check Hermies')
+  await t.engine.stop()
+})
+
+test('pollTimer ignores stale history replies when repeating a request in the same session', async () => {
+  installBrowserFakes()
+  const gateway = fakeGateway()
+  gateway.state.history['live-1'] = [
+    { role: 'user', text: 'check status' },
+    { role: 'assistant', text: 'stale yesterday answer' }
+  ]
+  const t = makeEngine({ gateway })
+  await t.engine.start({})
+  const s = t.sockets()[0]
+
+  await call(s, 'ask_hermes', { request: 'check status' })
+  // Simulate missed message.complete: message.start sets seen.working=true while session is idle
+  gateway.emit('live-1', 'message.start', {})
+  await tick(3200)
+  assert.equal(t.engine.snapshot().delegation.status, 'working', 'must not match stale reply from before delegation started')
+
+  // Now the new turn lands in history; next poll picks up the fresh reply
+  gateway.state.history['live-1'].push(
+    { role: 'user', text: 'check status' },
+    { role: 'assistant', text: 'fresh live answer' }
+  )
+  await tick(3200)
+  assert.equal(t.engine.snapshot().delegation.status, 'done')
+  assert.equal(t.engine.snapshot().delegation.result, 'fresh live answer')
   await t.engine.stop()
 })
 

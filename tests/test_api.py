@@ -36,8 +36,12 @@ def test_server_tool_routes(home):
     c = _client()
     r = c.post("/api/plugins/gemini-live/tool", json={"name": "nope", "args": {}}).json()
     assert r["ok"] is False
-    r = c.post("/api/plugins/gemini-live/tool", json={"name": "recall_memory", "args": {"query": "anything"}}).json()
-    assert r["ok"] is True and "builtin" in r["result"]
+    (home.path / "memories" / "USER.md").write_text(
+        "Single hit: backup schedule.\n§\nThree hits: backup server schedule nightly.\n",
+        encoding="utf-8",
+    )
+    r = c.post("/api/plugins/gemini-live/tool", json={"name": "recall_memory", "args": {"query": "backup server nightly"}}).json()
+    assert r["ok"] is True and r["result"]["builtin"][0].startswith("Three hits:")
     assert c.post("/api/plugins/gemini-live/tool", json={"name": "recall_memory", "args": "x"}).status_code == 400
 
 

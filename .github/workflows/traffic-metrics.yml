@@ -1,0 +1,67 @@
+name: Traffic & Metrics
+
+on:
+  schedule:
+    # Run daily at 03:15 UTC so GitHub's 14-day traffic window is archived permanently.
+    - cron: '15 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check TRAFFIC_TOKEN secret
+        id: check_token
+        env:
+          TRAFFIC_TOKEN: ${{ secrets.TRAFFIC_TOKEN }}
+        run: |
+          if [ -z "$TRAFFIC_TOKEN" ]; then
+            echo "::warning::TRAFFIC_TOKEN secret is not set. Create a fine-grained PAT with 'Administration: Read' on this repo and add it under Settings -> Secrets and variables -> Actions as TRAFFIC_TOKEN."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout main (metrics script)
+        if: steps.check_token.outputs.configured == 'true'
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            scripts/update_metrics.py
+
+      - name: Checkout or create orphan metrics branch
+        if: steps.check_token.outputs.configured == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git clone --branch metrics --single-branch "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" _metrics 2>/dev/null || {
+            mkdir -p _metrics
+            cd _metrics
+            git init
+            git checkout --orphan metrics
+            git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
+          }
+
+      - name: Fetch traffic and update metrics history
+        if: steps.check_token.outputs.configured == 'true'
+        env:
+          TRAFFIC_TOKEN: ${{ secrets.TRAFFIC_TOKEN }}
+        run: |
+          python3 scripts/update_metrics.py --repo "${{ github.repository }}" --out-dir _metrics
+
+      - name: Commit and push metrics branch
+        if: steps.check_token.outputs.configured == 'true'
+        run: |
+          cd _metrics
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add history.json daily.csv clones-chart.svg README.md
+          if git diff --cached --quiet; then
+            echo "No metric changes to commit."
+            exit 0
+          fi
+          git commit -m "chore(metrics): update traffic snapshot $(date -u +%Y-%m-%d)"
+          git push origin metrics

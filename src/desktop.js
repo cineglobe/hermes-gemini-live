@@ -34,6 +34,7 @@ const CSS = /*@CSS@*/ ''
 const $call = atom(null)
 const $status = atom(null)
 const $models = atom([])
+const $choice = atom({ model: '', voice: '', persona: '' })
 
 let engine = null
 let pluginCtx = null
@@ -45,6 +46,18 @@ function idle(call) {
 
 function active(call) {
   return Boolean(call) && (call.phase === 'connecting' || call.phase === 'live' || call.phase === 'reconnecting')
+}
+
+function getDelegations(call) {
+  if (!call) {
+    return []
+  }
+
+  if (call.delegations && call.delegations.length) {
+    return call.delegations
+  }
+
+  return call.delegation ? [call.delegation] : []
 }
 
 function phaseLabel(call) {
@@ -61,20 +74,22 @@ function phaseLabel(call) {
       return 'Call failed'
     case 'ending':
       return 'Ending…'
-    case 'live':
+    case 'live': {
       if (call.muted) {
         return call.pausedUntil ? 'Paused' : 'Muted'
       }
       if (call.modelSpeaking) {
         return 'Speaking'
       }
-      if (call.delegation && call.delegation.approval) {
+      const delegations = getDelegations(call)
+      if (delegations.some(d => d && d.approval)) {
         return `${call.agentName} needs you`
       }
-      if (call.delegation && call.delegation.status === 'working') {
+      if (delegations.some(d => d && d.status === 'working')) {
         return `${call.agentName} is working`
       }
       return call.userSpeaking ? 'Hearing you' : 'Listening'
+    }
     default:
       return 'Ready'
   }
@@ -126,11 +141,12 @@ let callSaid = ''
 
 function publishCall(snapshot) {
   const active = snapshot.phase === 'live' || snapshot.phase === 'reconnecting'
-  const d = snapshot.delegation
+  const delegations = getDelegations(snapshot)
+  const working = delegations.find(d => d && d.approval) || delegations.find(d => d && d.status === 'working')
   const detail = {
     source: 'gemini-live',
     active,
-    sessionId: active && d && d.status === 'working' ? d.sessionId : null,
+    sessionId: active && working ? working.sessionId : null,
     speaking: active && Boolean(snapshot.modelSpeaking)
   }
   const key = JSON.stringify(detail)
@@ -178,8 +194,13 @@ function getEngine() {
 }
 
 async function refreshStatus() {
+  const prev = $status.get()
   try {
-    $status.set(await rest('/status'))
+    const next = await rest('/status')
+    if (prev && prev.agent_name && next && next.agent_name && prev.agent_name !== next.agent_name) {
+      voiceSessionId = ''
+    }
+    $status.set(next)
   } catch (error) {
     $status.set({ ok: false, error: (error && error.message) || String(error) })
   }
@@ -211,7 +232,19 @@ async function startCall(options) {
     return
   }
 
-  await getEngine().start(options || {})
+  const saved = $choice.get()
+  const merged = { ...(options || {}) }
+  if (!merged.model && saved.model) {
+    merged.model = saved.model
+  }
+  if (!merged.voice && saved.voice) {
+    merged.voice = saved.voice
+  }
+  if (!merged.persona && saved.persona) {
+    merged.persona = saved.persona
+  }
+
+  await getEngine().start(merged)
   const call = $call.get()
 
   if (call && call.phase === 'error') {
@@ -341,8 +374,24 @@ function CallBar() {
   }
 
   const caption = latestCaption(call)
-  const d = call.delegation
   const pinned = call.targetThread
+  const working = getDelegations(call).filter(d => d && d.status === 'working')
+  const chipTip =
+    working.length > 1
+      ? working.map((d, i) => `${i + 1}. ${d.threadTitle ? `${d.threadTitle}: ` : ''}${d.request || 'Working'}`).join('\n')
+      : working.length === 1
+        ? working[0].threadTitle
+          ? `${working[0].threadTitle}: ${working[0].request}`
+          : working[0].request
+        : ''
+  const chipText =
+    working.length > 1
+      ? `${call.agentName} · ${working.length} tasks`
+      : working.length === 1
+        ? working[0].lastTool
+          ? `${call.agentName} · ${working[0].lastTool}`
+          : `${call.agentName} working`
+        : ''
 
   return jsxs('div', {
     className: 'glive-bar',
@@ -378,12 +427,12 @@ function CallBar() {
             })
           })
         : null,
-      d && d.status === 'working'
+      working.length > 0
         ? jsx(Tip, {
-            label: d.threadTitle ? `${d.threadTitle}: ${d.request}` : d.request,
+            label: chipTip,
             children: jsxs('div', {
               className: 'glive-chip',
-              children: [jsx(Codicon, { name: 'loading', size: '0.75rem', spinning: true }), jsx('span', { children: d.lastTool ? `${call.agentName} · ${d.lastTool}` : `${call.agentName} working` })]
+              children: [jsx(Codicon, { name: 'loading', size: '0.75rem', spinning: true }), jsx('span', { children: chipText })]
             })
           })
         : null,
@@ -474,47 +523,61 @@ function Transcript({ call }) {
 }
 
 function Activity({ call }) {
-  const d = call && call.delegation
+  const delegations =
+    call && call.delegations && call.delegations.length
+      ? call.delegations.slice().reverse()
+      : call && call.delegation
+        ? [call.delegation]
+        : []
   const items = call ? call.activity.slice().reverse() : []
 
   return jsxs('div', {
     className: 'glive-scroll',
     children: [
-      d
-        ? jsxs('div', {
-            className: `glive-card glive-card--${d.status}`,
-            children: [
-              jsxs('div', {
-                className: 'glive-card__head',
-                children: [
-                  jsx(Codicon, { name: d.status === 'working' ? 'loading' : d.status === 'done' ? 'check' : 'error', size: '0.85rem', spinning: d.status === 'working' }),
-                  jsx('span', { className: 'glive-strong', children: `${call.agentName} ${d.status === 'working' ? 'is working' : d.status === 'done' ? 'finished' : 'stopped'}` }),
-                  d.threadTitle ? jsx('span', { className: 'glive-badge glive-ellipsis', children: d.threadTitle }) : null,
-                  d.status === 'working'
-                    ? jsx(Button, { onClick: () => void getEngine().cancelHermes(), size: 'xs', type: 'button', variant: 'secondary', children: 'Stop' })
-                    : null
-                ]
-              }),
-              jsx('div', { className: 'glive-card__req', children: d.request }),
-              d.approval
-                ? jsxs('div', {
-                    className: 'glive-card__approval',
-                    children: [
-                      jsx('div', { className: 'glive-strong', children: 'Needs your approval' }),
-                      jsx('div', { className: 'glive-mono', children: d.approval.action }),
-                      jsx('div', {
-                        className: 'glive-card__actions',
-                        children: [
-                          jsx(Button, { key: 'yes', onClick: () => void getEngine().answerApproval('once'), size: 'xs', type: 'button', children: 'Approve' }),
-                          jsx(Button, { key: 'no', onClick: () => void getEngine().answerApproval('deny'), size: 'xs', type: 'button', variant: 'secondary', children: 'Deny' })
-                        ]
-                      })
-                    ]
-                  })
-                : null,
-              d.status === 'working' && d.lastTool ? jsx('div', { className: 'glive-dim', children: `Using ${d.lastTool} · ${d.toolCount || 0} tool calls` }) : null,
-              d.result ? jsx('div', { className: 'glive-card__result', children: d.result }) : null
-            ]
+      delegations.length
+        ? jsx('div', {
+            className: 'glive-cards',
+            children: delegations.map((d, idx) =>
+              jsxs(
+                'div',
+                {
+                  className: `glive-card glive-card--${d.status}`,
+                  children: [
+                    jsxs('div', {
+                      className: 'glive-card__head',
+                      children: [
+                        jsx(Codicon, { name: d.status === 'working' ? 'loading' : d.status === 'done' ? 'check' : 'error', size: '0.85rem', spinning: d.status === 'working' }),
+                        jsx('span', { className: 'glive-strong', children: `${call.agentName} ${d.status === 'working' ? 'is working' : d.status === 'done' ? 'finished' : 'stopped'}` }),
+                        d.threadTitle ? jsx('span', { className: 'glive-badge glive-ellipsis', children: d.threadTitle }) : null,
+                        d.status === 'working'
+                          ? jsx(Button, { onClick: () => void getEngine().cancelHermes(d.id), size: 'xs', type: 'button', variant: 'secondary', children: 'Stop' })
+                          : null
+                      ]
+                    }),
+                    jsx('div', { className: 'glive-card__req', children: d.request }),
+                    d.approval
+                      ? jsxs('div', {
+                          className: 'glive-card__approval',
+                          children: [
+                            jsx('div', { className: 'glive-strong', children: 'Needs your approval' }),
+                            jsx('div', { className: 'glive-mono', children: d.approval.action }),
+                            jsxs('div', {
+                              className: 'glive-card__actions',
+                              children: [
+                                jsx(Button, { onClick: () => void getEngine().answerApproval('once'), size: 'xs', type: 'button', children: 'Approve' }, 'yes'),
+                                jsx(Button, { onClick: () => void getEngine().answerApproval('deny'), size: 'xs', type: 'button', variant: 'secondary', children: 'Deny' }, 'no')
+                              ]
+                            })
+                          ]
+                        })
+                      : null,
+                    d.status === 'working' && d.lastTool ? jsx('div', { className: 'glive-dim', children: `Using ${d.lastTool} · ${d.toolCount || 0} tool calls` }) : null,
+                    d.result ? jsx('div', { className: 'glive-card__result', children: d.result }) : null
+                  ]
+                },
+                d.id || `d-${idx}`
+              )
+            )
           })
         : null,
       items.length
@@ -532,7 +595,7 @@ function Activity({ call }) {
               a.id
             )
           )
-        : d
+        : delegations.length
           ? null
           : jsx('div', { className: 'glive-empty', children: 'Tool calls and Hermes work show up here.' })
     ]
@@ -966,9 +1029,10 @@ function ConsolePage() {
   const call = useValue($call)
   const status = useValue($status)
   const models = useValue($models)
+  const choice = useValue($choice)
   const [tab, setTab] = useState('transcript')
   const [text, setText] = useState('')
-  const [choice, setChoice] = useState({ model: '', voice: '', persona: '' })
+  const setChoice = patch => $choice.set({ ...$choice.get(), ...patch })
 
   useEffect(() => {
     void refreshStatus().then(s => {
@@ -1041,11 +1105,11 @@ function ConsolePage() {
           jsxs('div', {
             className: 'glive-pickers',
             children: [
-              jsx(Picker, { disabled: live, label: 'Model', onChange: v => setChoice(c => ({ ...c, model: v })), options: modelOptions, value: model }),
+              jsx(Picker, { disabled: live, label: 'Model', onChange: v => setChoice({ model: v }), options: modelOptions, value: model }),
               jsx(Picker, {
                 label: 'Voice',
                 onChange: v => {
-                  setChoice(c => ({ ...c, voice: v }))
+                  setChoice({ voice: v })
                   if (live) {
                     getEngine().switchVoice(v)
                   }
@@ -1056,7 +1120,7 @@ function ConsolePage() {
               jsx(Picker, {
                 label: 'Persona',
                 onChange: v => {
-                  setChoice(c => ({ ...c, persona: v }))
+                  setChoice({ persona: v })
                   if (live) {
                     getEngine().switchPersona(v)
                   }
@@ -1125,6 +1189,7 @@ export default {
   name: 'Gemini Live',
   register(ctx) {
     pluginCtx = ctx
+    voiceSessionId = ''
 
     if (!document.getElementById(STYLE_ID)) {
       const style = document.createElement('style')
@@ -1134,6 +1199,8 @@ export default {
     }
 
     ctx.onDispose(() => {
+      voiceSessionId = ''
+      $choice.set({ model: '', voice: '', persona: '' })
       if (engine) {
         void engine.stop()
         engine = null
@@ -1160,7 +1227,35 @@ export default {
     window.dispatchEvent(new CustomEvent('hermes:airpods-gestures-query'))
     ctx.onDispose(() => window.dispatchEvent(new CustomEvent('hermes:voice-call', { detail: { source: 'gemini-live', active: false, sessionId: null, speaking: false } })))
 
-    ctx.onEvent('plugin.gemini-live.settings.changed', () => void refreshStatus())
+    const onScopeRefresh = () => {
+      voiceSessionId = ''
+      void refreshStatus()
+    }
+    ctx.onEvent('plugin.gemini-live.settings.changed', onScopeRefresh)
+    ctx.onEvent('profile.changed', onScopeRefresh)
+    ctx.onEvent('profiles.changed', onScopeRefresh)
+    ctx.onEvent('connection.changed', onScopeRefresh)
+    for (const key of ['activeProfile', 'profile', 'activeConnectionId', 'connectionId', 'connected']) {
+      const stateAtom = host.state && host.state[key]
+      if (stateAtom && typeof stateAtom.listen === 'function') {
+        const unsub = stateAtom.listen(onScopeRefresh)
+        if (typeof unsub === 'function') {
+          ctx.onDispose(unsub)
+        }
+      } else if (stateAtom && typeof stateAtom.subscribe === 'function') {
+        let first = true
+        const unsub = stateAtom.subscribe(() => {
+          if (first) {
+            first = false
+            return
+          }
+          onScopeRefresh()
+        })
+        if (typeof unsub === 'function') {
+          ctx.onDispose(unsub)
+        }
+      }
+    }
     void refreshStatus()
 
     // Hosts with the voice-engine picker area list "Gemini Live" next to the built-in engines and
