@@ -1,5 +1,5 @@
 name: gemini-live
-title: Gemini Live for Hermes
+title: Gemini Live
 repo: https://github.com/cineglobe/hermes-gemini-live
 sha: <full 40-character commit sha>
 description: >-
@@ -27,7 +27,7 @@ tier: community
 category: voice
 requires_hermes: ">=0.22.5"
 docs_url: https://github.com/cineglobe/hermes-gemini-live#readme
-version: "1.2.1"
+version: "1.3.0"
 image: https://raw.githubusercontent.com/cineglobe/hermes-gemini-live/<sha>/docs/assets/banner.png
 screenshots:
   - https://raw.githubusercontent.com/cineglobe/hermes-gemini-live/<sha>/docs/assets/approval.png

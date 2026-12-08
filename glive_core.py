@@ -33,7 +33,7 @@ from typing import Any, Callable, Optional
 logger = logging.getLogger(__name__)
 
 PLUGIN_ID = "gemini-live"
-VERSION = "1.2.1"
+VERSION = "1.3.0"
 
 API_ROOT = "https://generativelanguage.googleapis.com"
 # Ephemeral tokens are minted on v1beta and spent on the v1alpha *Constrained* socket (verified).
