@@ -341,3 +341,37 @@ def test_agent_is_named_after_the_profile(home, core):
     decls = {d["name"]: d for d in setup["tools"][0]["functionDeclarations"]}
     assert "Hand a request to Reach" in decls["ask_hermes"]["description"]
     assert "Steer work Reach is running" in decls["steer_hermes"]["description"]
+
+
+def test_system_instruction_grounds_threads_target_and_active_task(home, core):
+    settings = core.load_settings()
+    context = {
+        "chat_title": "Fix the build",
+        "target_thread": {"thread_id": "live-2", "title": "Refactor auth", "status": "working", "source": "selected"},
+        "threads": [
+            {"thread_id": "live-1", "title": "Fix the build", "status": "idle", "working": False, "on_screen": True, "recency": "3m ago", "latest": "CI is red"},
+            {"thread_id": "live-2", "title": "Refactor auth", "status": "working", "working": True, "selected": True, "recency": "just now", "latest": "editing middleware"},
+        ],
+        "active_task": {"request": "audit CI logs", "status": "working", "thread_title": "Fix the build", "last_tool": "terminal"},
+    }
+    text = core.build_system_instruction(settings, persona="hermes", context=context)
+    assert "Current target thread for follow-ups: “Refactor auth”" in text
+    assert "Refactor auth (working, target, just now): editing middleware" in text
+    assert "Background work in flight for this call" in text
+    assert "audit CI logs" in text
+    assert "select_thread" in text
+    assert "Never guess when a voice reference is ambiguous" in text
+
+    # Respects thread_control=False by omitting thread tools and workspace thread snapshot
+    no_threads = {**settings, "thread_control": False}
+    text_off = core.build_system_instruction(no_threads, persona="hermes", context=context)
+    assert "Current target thread for follow-ups" not in text_off
+    assert "Active and recent threads when this call connected" not in text_off
+    names_off = {t["declaration"]["name"] for t in core.tool_catalog(no_threads)}
+    assert "select_thread" not in names_off and "list_threads" not in names_off
+
+    # Default catalog exposes select_thread and where='target' + thread_ref on ask_hermes
+    catalog = {t["declaration"]["name"]: t["declaration"] for t in core.tool_catalog(settings)}
+    assert "select_thread" in catalog
+    assert "target" in catalog["ask_hermes"]["parameters"]["properties"]["where"]["enum"]
+    assert "thread_ref" in catalog["ask_hermes"]["parameters"]["properties"]
