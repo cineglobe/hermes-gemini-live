@@ -37,10 +37,41 @@
   // waiting on a prompt this tab cannot show.
   function createRpc() {
     let socket = null
+    let connecting = null
     let opening = null
+    let closed = false
+    let reconnectTimer = 0
+    let reconnectDelay = 1000
+    const MAX_RECONNECT_DELAY = 16000
     let nextId = 0
     const pending = new Map()
     const listeners = new Set()
+    const manualClose = new WeakSet()
+
+    function clearReconnect() {
+      if (reconnectTimer) {
+        window.clearTimeout(reconnectTimer)
+        reconnectTimer = 0
+      }
+    }
+
+    function scheduleReconnect() {
+      if (closed || listeners.size === 0 || reconnectTimer || (socket && socket.readyState === 1)) {
+        return
+      }
+
+      const delay = reconnectDelay
+      reconnectDelay = Math.min(reconnectDelay * 2, MAX_RECONNECT_DELAY)
+      reconnectTimer = window.setTimeout(() => {
+        reconnectTimer = 0
+        if (closed || listeners.size === 0) {
+          return
+        }
+        open().catch(() => {
+          scheduleReconnect()
+        })
+      }, delay)
+    }
 
     function open() {
       if (socket && socket.readyState === 1) {
@@ -53,64 +84,106 @@
 
       // SDK.buildWsUrl is the dashboard's own auth path: a single-use ticket in gated mode,
       // the page session otherwise. The plugin never reads a credential itself.
-      opening = SDK.buildWsUrl('/api/ws').then(
-        url =>
-          new Promise((resolve, reject) => {
-            const ws = new WebSocket(url)
-            ws.onopen = () => {
-              socket = ws
-              opening = null
-              resolve(ws)
-            }
-            ws.onerror = () => {
-              opening = null
-              reject(new Error('Could not connect to the Hermes gateway.'))
-            }
-            ws.onclose = () => {
-              if (socket === ws) {
-                socket = null
+      const promise = Promise.resolve()
+        .then(() => SDK.buildWsUrl('/api/ws'))
+        .then(
+          url =>
+            new Promise((resolve, reject) => {
+              let settled = false
+              const ws = new WebSocket(url)
+              connecting = ws
+              ws.onopen = () => {
+                settled = true
+                if (connecting === ws) {
+                  connecting = null
+                }
+                socket = ws
+                if (opening === promise) {
+                  opening = null
+                }
+                reconnectDelay = 1000
+                clearReconnect()
+                resolve(ws)
               }
-              pending.forEach(p => p.reject(new Error('Gateway connection closed.')))
-              pending.clear()
-            }
-            ws.onmessage = event => {
-              let frame
-              try {
-                frame = JSON.parse(event.data)
-              } catch {
-                return
-              }
-
-              if (frame.method === 'event' && frame.params) {
-                listeners.forEach(fn => {
-                  try {
-                    fn(frame.params)
-                  } catch {
-                    // a broken listener must not drop the stream
-                  }
-                })
-
-                return
-              }
-
-              if (frame.id !== undefined && pending.has(frame.id)) {
-                const p = pending.get(frame.id)
-                pending.delete(frame.id)
-                window.clearTimeout(p.timer)
-                if (frame.error) {
-                  p.reject(new Error(frame.error.message || 'Gateway error'))
-                } else {
-                  p.resolve(frame.result)
+              ws.onerror = () => {
+                if (opening === promise) {
+                  opening = null
+                }
+                if (!settled) {
+                  settled = true
+                  reject(new Error('Could not connect to the Hermes gateway.'))
                 }
               }
-            }
-          })
-      )
+              ws.onclose = () => {
+                if (socket === ws) {
+                  socket = null
+                }
+                if (connecting === ws) {
+                  connecting = null
+                }
+                if (opening === promise) {
+                  opening = null
+                }
+                if (!settled) {
+                  settled = true
+                  reject(new Error('Gateway connection closed.'))
+                }
+                pending.forEach(p => {
+                  window.clearTimeout(p.timer)
+                  p.reject(new Error('Gateway connection closed.'))
+                })
+                pending.clear()
+                if (!closed && !manualClose.has(ws) && listeners.size > 0) {
+                  scheduleReconnect()
+                }
+              }
+              ws.onmessage = event => {
+                let frame
+                try {
+                  frame = JSON.parse(event.data)
+                } catch {
+                  return
+                }
 
-      return opening
+                if (frame.method === 'event' && frame.params) {
+                  listeners.forEach(fn => {
+                    try {
+                      fn(frame.params)
+                    } catch {
+                      // a broken listener must not drop the stream
+                    }
+                  })
+
+                  return
+                }
+
+                if (frame.id !== undefined && pending.has(frame.id)) {
+                  const p = pending.get(frame.id)
+                  pending.delete(frame.id)
+                  window.clearTimeout(p.timer)
+                  if (frame.error) {
+                    p.reject(new Error(frame.error.message || 'Gateway error'))
+                  } else {
+                    p.resolve(frame.result)
+                  }
+                }
+              }
+            })
+        )
+        .catch(err => {
+          if (opening === promise) {
+            opening = null
+          }
+          throw err
+        })
+
+      opening = promise
+
+      return promise
     }
 
     async function request(method, params, timeoutMs) {
+      closed = false
       const ws = await open()
       const id = `gl${(nextId += 1)}`
 
@@ -120,7 +193,13 @@
           reject(new Error(`${method} timed out`))
         }, timeoutMs || 30000)
         pending.set(id, { resolve, reject, timer })
-        ws.send(JSON.stringify({ jsonrpc: '2.0', id, method, params: params || {} }))
+        try {
+          ws.send(JSON.stringify({ jsonrpc: '2.0', id, method, params: params || {} }))
+        } catch (err) {
+          pending.delete(id)
+          window.clearTimeout(timer)
+          reject(err)
+        }
       })
     }
 
@@ -129,11 +208,25 @@
       onEvent(fn) {
         listeners.add(fn)
 
-        return () => listeners.delete(fn)
+        return () => {
+          listeners.delete(fn)
+          if (listeners.size === 0) {
+            clearReconnect()
+            reconnectDelay = 1000
+          }
+        }
       },
       close() {
-        if (socket) {
-          socket.close()
+        closed = true
+        clearReconnect()
+        reconnectDelay = 1000
+        const ws = socket || connecting
+        socket = null
+        connecting = null
+        opening = null
+        if (ws) {
+          manualClose.add(ws)
+          ws.close()
         }
       }
     }
@@ -173,15 +266,24 @@
     return call
   }
 
+  function getDelegations(call) {
+    if (!call) return []
+    if (call.delegations && call.delegations.length) return call.delegations
+    return call.delegation ? [call.delegation] : []
+  }
+
   function phaseLabel(call) {
+    if (!call) return 'Ready'
     if (call.phase === 'connecting') return 'Connecting…'
     if (call.phase === 'reconnecting') return 'Reconnecting…'
     if (call.phase === 'error') return 'Call failed'
+    if (call.phase === 'ending') return 'Ending…'
     if (call.phase !== 'live') return 'Ready'
     if (call.muted) return call.pausedUntil ? 'Paused' : 'Muted'
     if (call.modelSpeaking) return 'Speaking'
-    if (call.delegation && call.delegation.approval) return `${call.agentName} needs you`
-    if (call.delegation && call.delegation.status === 'working') return `${call.agentName} is working`
+    const delegations = getDelegations(call)
+    if (delegations.some(d => d && d.approval)) return `${call.agentName} needs you`
+    if (delegations.some(d => d && d.status === 'working')) return `${call.agentName} is working`
     return call.userSpeaking ? 'Hearing you' : 'Listening'
   }
 
@@ -258,7 +360,7 @@
         h(
           'div',
           { className: `glive-line glive-line--${t.role}`, key: t.id },
-          h('span', { className: 'glive-line__who' }, t.role === 'user' ? 'You' : t.role === 'assistant' ? call.agentName : 'Update'),
+          h('span', { className: 'glive-line__who' }, t.role === 'user' ? 'You' : t.role === 'assistant' ? props.call.agentName : 'Update'),
           h('span', { className: 'glive-line__text' }, t.text)
         )
       )
@@ -266,38 +368,49 @@
   }
 
   function ActivityView(props) {
-    const d = props.call.delegation
+    const delegations =
+      props.call.delegations && props.call.delegations.length
+        ? props.call.delegations.slice().reverse()
+        : props.call.delegation
+          ? [props.call.delegation]
+          : []
     const items = props.call.activity.slice().reverse()
     return h(
       'div',
       { className: 'glive-scroll' },
-      d
+      delegations.length
         ? h(
             'div',
-            { className: `glive-card glive-card--${d.status}` },
-            h(
-              'div',
-              { className: 'glive-card__head' },
-              h('span', { className: 'glive-strong' }, `${call.agentName} ${d.status === 'working' ? 'is working' : d.status === 'done' ? 'finished' : 'stopped'}`),
-              d.status === 'working' ? h(Button, { onClick: () => void engine.cancelHermes(), size: 'sm', variant: 'secondary' }, 'Stop') : null
-            ),
-            h('div', { className: 'glive-card__req' }, d.request),
-            d.approval
-              ? h(
+            { className: 'glive-cards' },
+            delegations.map((d, idx) =>
+              h(
+                'div',
+                { className: `glive-card glive-card--${d.status}`, key: d.id || `d-${idx}` },
+                h(
                   'div',
-                  { className: 'glive-card__approval' },
-                  h('div', { className: 'glive-strong' }, 'Needs your approval'),
-                  h('div', { className: 'glive-mono' }, d.approval.action),
-                  h(
-                    'div',
-                    { className: 'glive-card__actions' },
-                    h(Button, { onClick: () => void engine.answerApproval('once'), size: 'sm' }, 'Approve'),
-                    h(Button, { onClick: () => void engine.answerApproval('deny'), size: 'sm', variant: 'secondary' }, 'Deny')
-                  )
-                )
-              : null,
-            d.status === 'working' && d.lastTool ? h('div', { className: 'glive-dim' }, `Using ${d.lastTool} · ${d.toolCount || 0} tool calls`) : null,
-            d.result ? h('div', { className: 'glive-card__result' }, d.result) : null
+                  { className: 'glive-card__head' },
+                  h('span', { className: 'glive-strong' }, `${props.call.agentName} ${d.status === 'working' ? 'is working' : d.status === 'done' ? 'finished' : 'stopped'}`),
+                  d.status === 'working' ? h(Button, { onClick: () => void engine.cancelHermes(d.id), size: 'sm', variant: 'secondary' }, 'Stop') : null
+                ),
+                h('div', { className: 'glive-card__req' }, d.request),
+                d.approval
+                  ? h(
+                      'div',
+                      { className: 'glive-card__approval' },
+                      h('div', { className: 'glive-strong' }, 'Needs your approval'),
+                      h('div', { className: 'glive-mono' }, d.approval.action),
+                      h(
+                        'div',
+                        { className: 'glive-card__actions' },
+                        h(Button, { onClick: () => void engine.answerApproval('once'), size: 'sm' }, 'Approve'),
+                        h(Button, { onClick: () => void engine.answerApproval('deny'), size: 'sm', variant: 'secondary' }, 'Deny')
+                      )
+                    )
+                  : null,
+                d.status === 'working' && d.lastTool ? h('div', { className: 'glive-dim' }, `Using ${d.lastTool} · ${d.toolCount || 0} tool calls`) : null,
+                d.result ? h('div', { className: 'glive-card__result' }, d.result) : null
+              )
+            )
           )
         : null,
       items.length
@@ -310,7 +423,7 @@
               a.detail ? h('span', { className: 'glive-dim glive-ellipsis' }, a.detail) : null
             )
           )
-        : d
+        : delegations.length
           ? null
           : h('div', { className: 'glive-empty' }, 'Tool calls and Hermes work show up here.')
     )

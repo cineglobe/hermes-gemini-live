@@ -79,14 +79,15 @@
 .glive-line__who { color: var(--gl-dim); font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.04em; padding-top: 0.1rem; }
 .glive-line--assistant .glive-line__who { color: var(--gl-accent); }
 .glive-line--system .glive-line__text { color: var(--gl-dim); font-style: italic; }
-.glive-card { border: 1px solid var(--gl-line); border-radius: 8px; padding: 0.6rem 0.7rem; display: flex; flex-direction: column; gap: 0.35rem; }
-.glive-card--working { border-color: color-mix(in srgb, var(--gl-accent) 55%, transparent); }
+.glive-cards { display: flex; flex-direction: column; gap: 0.5rem; flex: none; }
+.glive-card { flex: none; border: 1px solid var(--gl-line); border-radius: 8px; padding: 0.6rem 0.7rem; display: flex; flex-direction: column; gap: 0.35rem; }
+.glive-card--working { border-color: color-mix(in srgb, var(--gl-accent) 55%, transparent); background: color-mix(in srgb, var(--gl-accent) 5%, transparent); }
 .glive-card--failed { border-color: color-mix(in srgb, var(--gl-red) 55%, transparent); }
-.glive-card__head { display: flex; align-items: center; gap: 0.4rem; }
-.glive-card__head > button { margin-left: auto; }
-.glive-card__req { color: var(--gl-text); }
+.glive-card__head { display: flex; align-items: center; gap: 0.4rem; min-width: 0; }
+.glive-card__head > button { margin-left: auto; flex: none; }
+.glive-card__req { color: var(--gl-text); word-break: break-word; }
 .glive-card__result { color: var(--gl-dim); white-space: pre-wrap; max-height: 12rem; overflow: auto; }
-.glive-act { display: flex; align-items: center; gap: 0.45rem; min-width: 0; }
+.glive-act { flex: none; display: flex; align-items: center; gap: 0.45rem; min-width: 0; }
 .glive-act--error { color: var(--gl-red); }
 .glive-thread { display: flex; gap: 0.55rem; align-items: flex-start; padding: 0.35rem 0.2rem; border-bottom: 1px solid var(--gl-line); }
 .glive-thread__body { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 0.15rem; }
@@ -123,9 +124,10 @@
 .glive-bar__status { display: flex; gap: 0.35rem; align-items: baseline; }
 .glive-bar__caption { color: var(--gl-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .glive-chip {
-  display: inline-flex; align-items: center; gap: 0.3rem; padding: 0.1rem 0.45rem; border-radius: 999px;
+  flex: none; display: inline-flex; align-items: center; gap: 0.3rem; padding: 0.1rem 0.45rem; border-radius: 999px;
   background: var(--gl-soft); color: var(--gl-text); white-space: nowrap; max-width: 14rem; overflow: hidden;
 }
+.glive-chip > span { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .glive-icon--danger { color: var(--gl-red) !important; }
 .glive-icon--warn { color: var(--ui-yellow, var(--gl-accent)) !important; }
 .glive-composer-btn--live { color: var(--gl-accent) !important; animation: glive-pulse 1.6s ease-in-out infinite; }
@@ -135,7 +137,7 @@
 }
 .glive-status .glive-dot { margin-top: 0; width: 0.4rem; height: 0.4rem; }
 
-.glive-card__approval { display: grid; gap: 6px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--ui-border, rgba(127,127,127,.25)); }
+.glive-card__approval { display: grid; gap: 6px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--gl-line, var(--ui-border, rgba(127,127,127,.25))); }
 .glive-card__actions { display: flex; gap: 8px; }
 .glive-thread--open { cursor: pointer; border-radius: 6px; }
 .glive-thread--open:hover { background: var(--ui-hover, rgba(127,127,127,.1)); }
