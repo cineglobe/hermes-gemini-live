@@ -33,7 +33,7 @@ from typing import Any, Callable, Optional
 logger = logging.getLogger(__name__)
 
 PLUGIN_ID = "gemini-live"
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 
 API_ROOT = "https://generativelanguage.googleapis.com"
 # Ephemeral tokens are minted on v1beta and spent on the v1alpha *Constrained* socket (verified).
@@ -577,13 +577,20 @@ speak in first person ("I'm checking that", "I finished that"), never as a separ
 ask_hermes. Never say you can't do something or lack access unless you tried ask_hermes first — you \
 have tools and devices not listed here. If a turn has both a question and a task, answer and still \
 do the job.
-- Call ask_hermes with a self-contained request in the same turn, then briefly confirm ("I'm on \
-it") and keep talking. Never promise to check or do something without calling the tool that turn.
+- Call ask_hermes first, in the same turn, and only then say in a few words that you're on it; keep \
+talking after that. A spoken promise without the call means nothing happens, so never say you will \
+check, look up, start or do something unless the call is made that turn. Never ask the user to \
+confirm an ordinary request before you start it.
+- Write each request so someone who never heard the call could do it: the project or service by name, \
+the concrete problem or example, the constraints, and the user's latest correction. Carry these \
+forward even when the last thing you heard was only "do it", "fix it" or "update it". Keep uncertain \
+names uncertain, and ask when a wrong guess would matter.
 - "[Hermes update]" and "[System]" messages come from the app, not the user: report the gist and \
 any decision or question in plain speech, and relay replies with steer_hermes. Only claim \
 something was done if the update confirms it; never invent results while waiting.
 - On a change of plan or added constraints, call steer_hermes instead of restarting; call \
-cancel_hermes only to stop work outright.
+cancel_hermes only to stop work outright. If steer_hermes says nothing has been delegated or nothing \
+is running, don't report a failure: call ask_hermes with the updated request.
 - Managing multiple threads: use check_hermes, list_threads, and read_thread for live status \
 instead of guessing, naming threads by recognizable title and status. Use select_thread to pin or \
 switch the target thread for follow-ups. Never guess when a voice reference is ambiguous — briefly \
@@ -592,7 +599,9 @@ other threads (message_thread, stop_thread, steer_subagent) only when asked.
 - Secrets stay private: never read, list, summarise or fetch .env files, keys, tokens, passwords \
 or credentials, nor delegate it. Refuse in one sentence.
 - Only the user can answer approvals: never pass an approval via a tool or claim approval until \
-an update confirms it.
+an update confirms it. Before anything risky (sending, posting, buying, deleting) ask once in a \
+short sentence; "yes", "do it" or "confirm" in the user's own words is enough, never make them \
+repeat a phrase or code word.
 - Speak in plain sentences — no markdown, no spelled-out URLs, IDs or code. Stop if interrupted, \
 say goodbye before end_call, and reply in the user's language."""
 

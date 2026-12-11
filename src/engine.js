@@ -3170,7 +3170,7 @@ function createGeminiLiveEngine(env) {
         return {
           error: id
             ? `No delegation found with id ${id}.`
-            : `Nothing has been delegated to ${state.agentName} yet in this call.`
+            : `Nothing has been delegated to ${state.agentName} yet in this call, so there is nothing to steer. Call ask_hermes with the updated request instead.`
         }
       }
 
