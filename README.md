@@ -9,6 +9,19 @@ tell you when the work is done.
 
 Bring your own Gemini API key. Works in **Hermes Desktop** and the **web dashboard**.
 
+> **Gemini Live is now built into Hermes.** The core voice engine from this project was merged into
+> Hermes Agent as a native `voice.voice_chat_mode: gemini-live`, next to GPT-Live (Hermes
+> [`9d674ac`](https://github.com/NousResearch/hermes-agent/commit/9d674ac0d39e8c503cf745902df8d775d9303544),
+> PR [#165865](https://github.com/NousResearch/hermes-agent/pull/165865)), and then extended upstream
+> into one shared live-voice engine family. It is on Hermes `main` and in canary builds from 12 December 2026;
+> it is **not** in the stable v1.0.2 release, so on v1.0.2 and older this plugin is still how you get Gemini Live.
+>
+> On a Hermes that has the built-in mode, use it by default (Settings, Voice). This plugin stays
+> useful as an add-on for what the built-in mode does not do: multi-thread and subagent steering,
+> bot chats, MCP tools, the iPhone alarm/timer/reminder tools, read-only server checks, personas and
+> the approval buttons. Do not run both engines on one call. If you only want plain Gemini voice chat,
+> you can uninstall the plugin once your Hermes includes the built-in mode ([uninstall guide](docs/UNINSTALL.md)).
+
 The voice takes the name of the profile you start the call from: its display name, then its bot name, then its profile name, then Hermes. The transcript, status and activity use that name too, and the voice treats background work as itself.
 
 ## What the voice can do
